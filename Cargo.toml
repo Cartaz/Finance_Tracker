@@ -9,7 +9,7 @@ members = [
 [workspace.package]
 edition = "2024"
 license = "MIT"
-version = "0.1.0"
+version = "2.0.0"
 
 [workspace.dependencies]
 ft-domain = { path = "crates/ft-domain" }

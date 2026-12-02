@@ -4,61 +4,45 @@ set -Eeuo pipefail
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT_DIR"
 
-for required_file in requirements.txt requirements-dev.txt; do
-  if [[ ! -f "$required_file" ]]; then
-    echo "[ERROR] $required_file not found in $ROOT_DIR" >&2
-    exit 1
-  fi
-done
+export PATH="$HOME/.cargo/bin:$PATH"
 
-PYTHON_BIN=""
-for candidate in python3.14 python3.13 python3.12 python3; do
-  if command -v "$candidate" >/dev/null 2>&1; then
-    if "$candidate" - <<'PY' >/dev/null 2>&1
-import sys
-raise SystemExit(0 if sys.version_info >= (3, 12) else 1)
-PY
-    then
-      PYTHON_BIN="$candidate"
-      break
-    fi
-  fi
-done
-
-if [[ -z "$PYTHON_BIN" ]]; then
-  echo "[ERROR] Python 3.12+ is required." >&2
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "[ERROR] cargo not found in PATH or \$HOME/.cargo/bin." >&2
   exit 1
 fi
 
-echo "[INFO] Using $($PYTHON_BIN --version)"
+echo "[INFO] Building Finance Tracker (Rust --release --locked)..."
+cargo build --release --locked --bin finance-tracker
 
-venv_usable() {
-  [[ -x .venv/bin/python ]] || return 1
-  .venv/bin/python - <<'PY' >/dev/null 2>&1
-import sys
-raise SystemExit(0 if sys.version_info >= (3, 12) else 1)
-PY
-}
+BIN_SRC="$ROOT_DIR/target/release/finance-tracker"
+INSTALL_DIR="$HOME/Programmi/Finance_Tracker"
+BIN_DST="$INSTALL_DIR/finance-tracker"
+DESKTOP_DIR="$HOME/.local/share/applications"
+DESKTOP_FILE="$DESKTOP_DIR/finance-tracker.desktop"
 
-if ! venv_usable; then
-  echo "[INFO] Creating or repairing virtual environment"
-  rm -rf .venv
-  "$PYTHON_BIN" -m venv .venv
+mkdir -p "$INSTALL_DIR" "$DESKTOP_DIR"
+install -m 0755 "$BIN_SRC" "$BIN_DST"
+
+cat >"$DESKTOP_FILE" <<EOF
+[Desktop Entry]
+Version=1.5
+Type=Application
+Name=Finance Tracker
+Comment=Gestione delle finanze personali, locale e senza cloud
+Comment[en]=Local-first personal finance tracker
+Exec=$BIN_DST
+Path=$INSTALL_DIR
+Icon=finance-tracker
+Terminal=false
+Categories=Office;Finance;
+Keywords=finance;budget;bank;money;finanze;spese;conti;
+StartupNotify=true
+StartupWMClass=Finance Tracker
+EOF
+
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 || true
 fi
 
-.venv/bin/python -m pip install --upgrade pip
-.venv/bin/python -m pip install -r requirements.txt -r requirements-dev.txt
-
-.venv/bin/python - <<'PY'
-import sqlite3
-import PySide6
-from PySide6.QtQml import QQmlApplicationEngine
-from PySide6.QtQuickControls2 import QQuickStyle
-
-print(f"[OK] PySide6 {PySide6.__version__}")
-print(f"[OK] SQLite {sqlite3.sqlite_version}")
-print(f"[OK] Qt Quick {QQmlApplicationEngine.__name__} / {QQuickStyle.__name__}")
-PY
-
-echo "[OK] Installation complete"
-echo "[INFO] Launch with: .venv/bin/python main.py"
+echo "[OK] Installed binary: $BIN_DST ($(du -h "$BIN_DST" | cut -f1))"
+echo "[OK] Installed desktop entry: $DESKTOP_FILE"

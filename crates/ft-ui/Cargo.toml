@@ -1,0 +1,21 @@
+[package]
+name = "ft-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "finance-tracker"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+ft-core.workspace = true
+ft-domain.workspace = true
+iced.workspace = true
+suite-dbus.workspace = true
+suite-platform.workspace = true
+suite-ui.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

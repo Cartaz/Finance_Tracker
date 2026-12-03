@@ -8,7 +8,7 @@ Cargo workspace organized into three focused crates:
 
 - **`crates/ft-domain`** — pure domain library (zero I/O, zero SQLite, zero UI): exact symmetric `i64` minor-unit money, strict anti-ambiguity Italian currency parser, `Decimal` FX/rate math with `MidpointAwayFromZero` (`ROUND_HALF_UP`), exact `BigUint` rational French/Italian/Bullet amortization (`AmortizationPolicy`), calendar math, `TrackingBoundaryPolicy`, and `PostingPolicy`.
 - **`crates/ft-core`** — SQLite v10 persistence (`rusqlite` bundled with WAL + foreign-key enforcement + online backup API), `LedgerService` (sole accounting writer), accounts/categories/payees/FX/reporting/budgets/schedules/loans/forecasting/reconciliation/backup-restore, and `AppController`.
-- **`crates/ft-ui`** — native Wayland/X11 desktop UI (`iced` 0.13 + `tiny-skia` + `suite-ui` + `suite-dbus`) implementing the Dark Neumorphism design system (`#141414` surface, `#ff6600` state accent, `DejaVu Sans`), all 9 views (Setup, Dashboard, Transactions, Accounts, Budgets, Forecast, Loans, Scheduled, Tools), background worker tasks for heavy I/O (backup/export/restore/CSV import), maintenance lock, close-request busy guard, and clean `SIGTERM`/`SIGINT` handling.
+- **`crates/ft-ui`** — native Wayland/X11 desktop UI (`iced` 0.14 + `tiny-skia` + `suite-ui` + `suite-dbus`) implementing the Dark Neumorphism design system (`#141414` surface, `#ff6600` state accent, `DejaVu Sans`), all 9 views (Setup, Dashboard, Transactions, Accounts, Budgets, Forecast, Loans, Scheduled, Tools), background worker tasks for heavy I/O (backup/export/restore/CSV import), maintenance lock, close-request busy guard, and clean `SIGTERM`/`SIGINT` handling.
 
 Audit history lives in [`docs/audits/`](docs/audits/).
 
@@ -29,7 +29,6 @@ Audit history lives in [`docs/audits/`](docs/audits/).
 
 - Linux desktop (CachyOS/Arch + KDE Plasma Wayland is first-class)
 - Rust toolchain (`cargo`, `rustc`, `clippy`, `rustfmt`)
-- Sibling workspace `rust-suite-common` (`suite-ui`, `suite-dbus`, `suite-platform`)
 
 ## Build & Install
 

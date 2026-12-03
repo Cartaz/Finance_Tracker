@@ -168,6 +168,7 @@ pub fn action_btn<'a, Message: Clone + 'a>(
                 text_color: color,
                 border: Border::default(),
                 shadow: Shadow::default(),
+                snap: false,
             }
         });
     let inner_btn = match on_press {
@@ -286,7 +287,8 @@ pub fn check_field<'a, Message: Clone + 'a>(
     checked: bool,
     on_toggle: impl Fn(bool) -> Message + 'a,
 ) -> Element<'a, Message> {
-    checkbox(label, checked)
+    checkbox(checked)
+        .label(label)
         .on_toggle(on_toggle)
         .size(18)
         .text_size(13)
@@ -383,9 +385,11 @@ pub fn data_row<'a, Message: 'a>(
     }
 
     let divider =
-        container(Space::new(Length::Fill, Length::Fixed(1.0))).style(|_| container::Style {
-            background: Some(Background::Color(LINE)),
-            ..Default::default()
+        container(Space::new().width(Length::Fill).height(Length::Fixed(1.0))).style(|_| {
+            container::Style {
+                background: Some(Background::Color(LINE)),
+                ..Default::default()
+            }
         });
 
     column![body, divider].width(Length::Fill).into()

@@ -15,9 +15,6 @@ fn main() -> iced::Result {
         if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
             std::env::set_var("TOKIO_WORKER_THREADS", "2");
         }
-        if std::env::var_os("RAYON_NUM_THREADS").is_none() {
-            std::env::set_var("RAYON_NUM_THREADS", "2");
-        }
         if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
             std::env::set_var("MALLOC_ARENA_MAX", "2");
         }
@@ -31,7 +28,8 @@ fn main() -> iced::Result {
         .with_target(false)
         .init();
 
-    iced::application(FinanceApp::title, FinanceApp::update, FinanceApp::view)
+    iced::application(FinanceApp::new, FinanceApp::update, FinanceApp::view)
+        .title(FinanceApp::title)
         .subscription(FinanceApp::subscription)
         .theme(FinanceApp::theme)
         .default_font(Font::with_name("DejaVu Sans"))
@@ -41,5 +39,5 @@ fn main() -> iced::Result {
             exit_on_close_request: false,
             ..Default::default()
         })
-        .run_with(FinanceApp::new)
+        .run()
 }

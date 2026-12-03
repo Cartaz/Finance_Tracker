@@ -642,7 +642,10 @@ impl FinanceApp {
 
     pub fn subscription(&self) -> Subscription<Message> {
         let close_sub = window::close_requests().map(Message::WindowCloseRequested);
-        let key_sub = keyboard::on_key_press(|key, modifiers| {
+        let key_sub = keyboard::listen().filter_map(|event| {
+            let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
+                return None;
+            };
             let is_ctrl = modifiers.control();
             match key {
                 keyboard::Key::Named(keyboard::key::Named::Escape) => {
@@ -2726,29 +2729,32 @@ fn add_days_iso(raw: &str, days: i64) -> String {
 }
 
 fn posix_signal_stream() -> impl iced::futures::Stream<Item = Message> {
-    iced::stream::channel(4, |mut output| async move {
-        use iced::futures::SinkExt;
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut sigterm = signal(SignalKind::terminate()).ok();
-        let mut sigint = signal(SignalKind::interrupt()).ok();
-        match (&mut sigterm, &mut sigint) {
-            (Some(t), Some(i)) => {
-                tokio::select! {
-                    _ = t.recv() => {}
-                    _ = i.recv() => {}
+    iced::stream::channel(
+        4,
+        |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
+            use iced::futures::SinkExt;
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut sigterm = signal(SignalKind::terminate()).ok();
+            let mut sigint = signal(SignalKind::interrupt()).ok();
+            match (&mut sigterm, &mut sigint) {
+                (Some(t), Some(i)) => {
+                    tokio::select! {
+                        _ = t.recv() => {}
+                        _ = i.recv() => {}
+                    }
+                }
+                (Some(t), None) => {
+                    t.recv().await;
+                }
+                (None, Some(i)) => {
+                    i.recv().await;
+                }
+                (None, None) => {
+                    std::future::pending::<()>().await;
                 }
             }
-            (Some(t), None) => {
-                t.recv().await;
-            }
-            (None, Some(i)) => {
-                i.recv().await;
-            }
-            (None, None) => {
-                std::future::pending::<()>().await;
-            }
-        }
-        let _ = output.send(Message::SignalShutdown).await;
-        std::future::pending::<()>().await;
-    })
+            let _ = output.send(Message::SignalShutdown).await;
+            std::future::pending::<()>().await;
+        },
+    )
 }

@@ -4,7 +4,9 @@ use ft_core::app_state::TransactionView;
 use ft_core::reporting::MissingFx;
 use iced::widget::{Column, Row, Space, column, container, row, scrollable, stack, text};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Shadow};
-use suite_ui::{ThemeTokens, neu_inset_sdf, neu_raised_soft, neu_raised_strong, styles};
+use suite_ui::{
+    ThemeTokens, neu_inset_sdf, neu_raised_soft, neu_raised_strong, styles, window_root,
+};
 
 use crate::state::{
     FinanceApp, Message, ModalState, Page, account_type_label, freq_label, kind_label,
@@ -42,10 +44,7 @@ impl FinanceApp {
             layers.push(self.view_modal(modal));
         }
 
-        stack(layers)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        window_root(stack(layers).width(Length::Fill).height(Length::Fill)).into()
     }
 
     fn view_boot_error<'a>(&'a self, err: &'a str) -> Element<'a, Message> {
@@ -186,7 +185,7 @@ impl FinanceApp {
         let sidebar_col = column![
             header,
             nav_col,
-            Space::with_height(Length::Fill),
+            Space::new().height(Length::Fill),
             status_box
         ]
         .spacing(20)
@@ -206,7 +205,7 @@ impl FinanceApp {
                 .size(11)
                 .font(FONT_EXTRA_BOLD)
                 .color(ThemeTokens::ACCENT),
-            Space::with_width(Length::Fill),
+            Space::new().width(Length::Fill),
             action_btn(
                 "Aggiorna",
                 Some(Message::RefreshAll),
@@ -1065,7 +1064,7 @@ impl FinanceApp {
                 ThemeTokens::TEXT,
                 Vec::new(),
             ),
-            None => Space::with_height(0).into(),
+            None => Space::new().height(0).into(),
         };
 
         let items: Vec<Element<'_, Message>> = self
@@ -2177,15 +2176,18 @@ impl FinanceApp {
     fn view_toast<'a>(&'a self, msg: &'a str, bad: bool) -> Element<'a, Message> {
         let bar_color = if bad { DANGER } else { ThemeTokens::ACCENT };
         let txt_color = if bad { DANGER } else { ThemeTokens::TEXT };
-        let bar = container(Space::new(Length::Fixed(4.0), Length::Fixed(24.0))).style(move |_| {
-            container::Style {
-                background: Some(Background::Color(bar_color)),
-                border: Border {
-                    radius: 2.0.into(),
-                    ..Default::default()
-                },
+        let bar = container(
+            Space::new()
+                .width(Length::Fixed(4.0))
+                .height(Length::Fixed(24.0)),
+        )
+        .style(move |_| container::Style {
+            background: Some(Background::Color(bar_color)),
+            border: Border {
+                radius: 2.0.into(),
                 ..Default::default()
-            }
+            },
+            ..Default::default()
         });
         let inner = row![bar, text(msg).size(13).color(txt_color)]
             .spacing(12)
@@ -2258,7 +2260,7 @@ impl FinanceApp {
                 .color(ThemeTokens::TEXT),
             body,
             row![
-                Space::with_width(Length::Fill),
+                Space::new().width(Length::Fill),
                 action_btn(
                     "Annulla",
                     Some(Message::ModalCancel),

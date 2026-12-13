@@ -402,44 +402,88 @@ impl ReportingService {
         as_of_date: &str,
     ) -> Result<BalanceOverview> {
         let conn = db.connection()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT a.id, a.name, a.type, a.currency_code,
-                        COALESCE((
-                            SELECT SUM(e.quantity_minor)
-                            FROM entries e
-                            CROSS JOIN transactions t
-                              ON t.id = e.transaction_id AND t.book_id = e.book_id
-                            WHERE e.book_id = a.book_id AND e.account_id = a.id
-                              AND t.transaction_date <= ?1
-                        ), 0) AS quantity_balance
-                 FROM accounts a
-                 WHERE a.book_id = ?2 AND a.type IN ('ASSET', 'LIABILITY')
-                 ORDER BY a.type, a.name COLLATE NOCASE, a.id",
+        // O(log N) covering-index check: when no transaction in the book is newer than
+        // `as_of_date` (the common "as of today" dashboard view), we can sum `entries`
+        // directly without joining every entry row against `transactions`.
+        let max_tx_date: Option<String> = conn
+            .query_row(
+                "SELECT MAX(transaction_date) FROM transactions WHERE book_id = ?1",
+                [book_id],
+                |r| r.get(0),
             )
             .map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
+        let all_up_to_date = max_tx_date
+            .as_deref()
+            .is_none_or(|max_d| max_d <= as_of_date);
 
-        let rows = stmt
-            .query_map(params![as_of_date, book_id], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)?,
-                ))
-            })
-            .map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
+        let raw_rows: Vec<(i64, String, String, String, i64)> = if all_up_to_date {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT a.id, a.name, a.type, a.currency_code,
+                            COALESCE((
+                                SELECT SUM(e.quantity_minor)
+                                FROM entries e
+                                WHERE e.book_id = a.book_id AND e.account_id = a.id
+                            ), 0) AS quantity_balance
+                     FROM accounts a
+                     WHERE a.book_id = ?1 AND a.type IN ('ASSET', 'LIABILITY')
+                     ORDER BY a.type, a.name COLLATE NOCASE, a.id",
+                )
+                .map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
+            let mapped = stmt
+                .query_map([book_id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                })
+                .map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
+            mapped
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT a.id, a.name, a.type, a.currency_code,
+                            COALESCE((
+                                SELECT SUM(e.quantity_minor)
+                                FROM entries e
+                                CROSS JOIN transactions t
+                                  ON t.id = e.transaction_id AND t.book_id = e.book_id
+                                WHERE e.book_id = a.book_id AND e.account_id = a.id
+                                  AND t.transaction_date <= ?1
+                            ), 0) AS quantity_balance
+                     FROM accounts a
+                     WHERE a.book_id = ?2 AND a.type IN ('ASSET', 'LIABILITY')
+                     ORDER BY a.type, a.name COLLATE NOCASE, a.id",
+                )
+                .map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
+            let mapped = stmt
+                .query_map(params![as_of_date, book_id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                })
+                .map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
+            mapped
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?
+        };
 
         let mut missing = BTreeSet::new();
-        let mut items = Vec::new();
+        let mut items = Vec::with_capacity(raw_rows.len());
         let mut assets: i64 = 0;
         let mut liabilities: i64 = 0;
         let mut complete = true;
 
-        for row in rows {
-            let (id, name, acc_type, currency, quantity) =
-                row.map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
+        for (id, name, acc_type, currency, quantity) in raw_rows {
             let mut item_missing = BTreeSet::new();
             let base_value =
                 Self::convert_cached(fx_cache, quantity, &currency, as_of_date, &mut item_missing)?;

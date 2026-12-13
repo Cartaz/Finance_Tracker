@@ -1,8 +1,9 @@
 //! Verified SQLite Online Backup API snapshots and rollback-safe restore state machine
 //! (`core/backup_service.py` + `core/backup_controller.py`).
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, UNIX_EPOCH};
@@ -45,9 +46,21 @@ pub struct RestoreResult {
     pub schema_version: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BackupMetaStamp {
+    ino: u64,
+    size_bytes: u64,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+}
+
 pub struct BackupService {
     live_db_path: PathBuf,
     backup_dir: PathBuf,
+    /// Listing-only cache mapping managed backup filename -> (inode/size/mtime stamp, schema_version).
+    /// Any change in inode, byte length, or nanosecond mtime invalidates the entry immediately.
+    /// Restore and inspect paths always bypass this cache and verify SQLite directly.
+    list_cache: Mutex<HashMap<String, (BackupMetaStamp, i64)>>,
 }
 
 impl BackupService {
@@ -55,6 +68,7 @@ impl BackupService {
         Self {
             live_db_path: live_db_path.into(),
             backup_dir: backup_dir.into(),
+            list_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -66,6 +80,7 @@ impl BackupService {
         fs::create_dir_all(&self.backup_dir)
             .map_err(|e| FinanceError::Backup(format!("cannot create backup dir: {e}")))?;
         let mut items = Vec::new();
+        let mut seen_names = HashSet::new();
         let entries = fs::read_dir(&self.backup_dir)
             .map_err(|e| FinanceError::Backup(format!("cannot list backups: {e}")))?;
         for entry in entries.flatten() {
@@ -79,23 +94,50 @@ impl BackupService {
             if !name.starts_with(BACKUP_PREFIX) || !name.ends_with(BACKUP_SUFFIX) {
                 continue;
             }
-            let schema_version = match Self::read_schema_version(&path) {
-                Ok(v) => v,
-                Err(err) => {
-                    warn!(
-                        "Ignoring unreadable managed backup {}: {err}",
-                        path.display()
-                    );
-                    continue;
-                }
-            };
             let Ok(meta) = fs::metadata(&path) else {
                 continue;
             };
-            let modified_utc = meta
+            let mod_dur = meta
                 .modified()
                 .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+            let stamp = mod_dur.map(|d| BackupMetaStamp {
+                ino: meta.ino(),
+                size_bytes: meta.len(),
+                mtime_secs: d.as_secs(),
+                mtime_nanos: d.subsec_nanos(),
+            });
+            let cached_version = stamp.and_then(|s| {
+                self.list_cache
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.get(name).copied())
+                    .filter(|(cached_stamp, _)| *cached_stamp == s)
+                    .map(|(_, ver)| ver)
+            });
+            let schema_version = if let Some(ver) = cached_version {
+                ver
+            } else {
+                match Self::read_schema_version(&path) {
+                    Ok(v) => {
+                        if let Some(s) = stamp
+                            && let Ok(mut guard) = self.list_cache.lock()
+                        {
+                            guard.insert(name.to_string(), (s, v));
+                        }
+                        v
+                    }
+                    Err(err) => {
+                        warn!(
+                            "Ignoring unreadable managed backup {}: {err}",
+                            path.display()
+                        );
+                        continue;
+                    }
+                }
+            };
+            seen_names.insert(name.to_string());
+            let modified_utc = mod_dur
                 .and_then(|d| DateTime::<Utc>::from_timestamp(d.as_secs() as i64, d.subsec_nanos()))
                 .map(|dt| dt.to_rfc3339())
                 .unwrap_or_default();
@@ -105,6 +147,9 @@ impl BackupService {
                 modified_utc,
                 schema_version,
             });
+        }
+        if let Ok(mut guard) = self.list_cache.lock() {
+            guard.retain(|k, _| seen_names.contains(k));
         }
         items.sort_by(|a, b| b.modified_utc.cmp(&a.modified_utc));
         Ok(items)
@@ -130,6 +175,26 @@ impl BackupService {
             .backup_dir
             .join(format!("{BACKUP_PREFIX}{stamp}{BACKUP_SUFFIX}"));
         let info = self.backup_to(&dest)?;
+        if let Ok(meta) = fs::metadata(&dest)
+            && let Some(mod_dur) = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            && let Ok(mut guard) = self.list_cache.lock()
+        {
+            guard.insert(
+                info.name.clone(),
+                (
+                    BackupMetaStamp {
+                        ino: meta.ino(),
+                        size_bytes: meta.len(),
+                        mtime_secs: mod_dur.as_secs(),
+                        mtime_nanos: mod_dur.subsec_nanos(),
+                    },
+                    info.schema_version,
+                ),
+            );
+        }
         if prune {
             self.prune_managed_backups(&dest);
         }
@@ -536,7 +601,12 @@ impl BackupService {
                 continue;
             }
             match fs::remove_file(&path) {
-                Ok(()) => info!("Removed old managed backup {name}"),
+                Ok(()) => {
+                    if let Ok(mut guard) = self.list_cache.lock() {
+                        guard.remove(&name);
+                    }
+                    info!("Removed old managed backup {name}");
+                }
                 Err(err) => warn!("Could not remove old managed backup {name}: {err}"),
             }
         }

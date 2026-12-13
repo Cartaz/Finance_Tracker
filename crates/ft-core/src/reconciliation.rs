@@ -22,6 +22,7 @@ use crate::payee::PayeeService;
 
 const MAX_CSV_BYTES: usize = 10_000_000;
 const MAX_CSV_ROWS: usize = 10_000;
+pub const DEFAULT_BATCH_LIST_LIMIT: i64 = 50;
 
 const TERMINAL_STATES: [&str; 3] = ["MATCHED", "POSTED", "IGNORED"];
 const BLOCKED_POST_STATES: [&str; 2] = ["OUTSIDE_TRACKING", "TRACKING_AMBIGUOUS"];
@@ -435,6 +436,15 @@ impl ReconciliationService {
         drop(stmt);
 
         let mut out = Vec::with_capacity(raw_rows.len());
+        let candidates_by_key = if let (Some(min_date), Some(max_date)) = (
+            raw_rows.iter().map(|r| r.tx_date.as_str()).min(),
+            raw_rows.iter().map(|r| r.tx_date.as_str()).max(),
+        ) {
+            Self::candidates_for_date_range(conn, book_id, source_account_id, min_date, max_date)?
+        } else {
+            HashMap::new()
+        };
+        let mut caps_cache: HashMap<(String, bool), HashMap<String, Vec<i64>>> = HashMap::new();
         for r in raw_rows {
             let RawBatchRow {
                 id,
@@ -447,10 +457,17 @@ impl ReconciliationService {
                 stored_state,
                 matched_id,
             } = r;
-            let candidates =
-                Self::candidate_details(conn, book_id, source_account_id, &tx_date, amt)?;
+            let candidates = candidates_by_key
+                .get(&(tx_date.clone(), amt))
+                .cloned()
+                .unwrap_or_default();
             let eff_state = Self::effective_state(&stored_state, candidates.len());
-            let caps = Self::posting_capabilities(source_account_id, &ccy, amt, &accounts);
+            let caps = caps_cache
+                .entry((ccy.clone(), amt < 0))
+                .or_insert_with(|| {
+                    Self::posting_capabilities(source_account_id, &ccy, amt, &accounts)
+                })
+                .clone();
             out.push(ImportRowView {
                 id,
                 row_number: row_num,
@@ -933,6 +950,69 @@ impl ReconciliationService {
         caps
     }
 
+    fn candidates_for_date_range(
+        conn: &Connection,
+        book_id: i64,
+        account_id: i64,
+        min_date: &str,
+        max_date: &str,
+    ) -> Result<HashMap<(String, i64), Vec<CandidateTransaction>>> {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT t.id, t.kind, t.transaction_date, t.currency_code,
+                        t.description, COALESCE(p.name, '') AS payee_name,
+                        SUM(e.quantity_minor) AS net_qty
+                 FROM transactions t
+                 CROSS JOIN entries e ON e.transaction_id=t.id AND +e.book_id=t.book_id
+                 LEFT JOIN payees p ON p.id=t.payee_id AND p.book_id=t.book_id
+                 WHERE t.book_id=?1 AND t.transaction_date BETWEEN ?2 AND ?3
+                   AND +e.account_id=?4
+                   AND t.kind <> 'REVERSAL'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM transactions r
+                       WHERE r.book_id=t.book_id AND r.reverses_transaction_id=t.id
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM reconciliation_links l
+                       WHERE l.book_id=t.book_id AND l.account_id=?4 AND l.transaction_id=t.id
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM import_rows r
+                       JOIN import_batches b ON b.id=r.batch_id AND b.book_id=r.book_id
+                       WHERE r.book_id=t.book_id AND b.account_id=?4
+                         AND r.matched_transaction_id=t.id
+                         AND r.review_state IN ('MATCHED', 'POSTED')
+                   )
+                 GROUP BY t.id
+                 ORDER BY t.id",
+            )
+            .map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![book_id, min_date, max_date, account_id], |r| {
+                Ok((
+                    CandidateTransaction {
+                        id: r.get(0)?,
+                        kind: r.get(1)?,
+                        transaction_date: r.get(2)?,
+                        currency_code: r.get(3)?,
+                        description: r.get(4)?,
+                        payee_name: r.get(5)?,
+                    },
+                    r.get::<_, Option<i64>>(6)?,
+                ))
+            })
+            .map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
+        let mut by_key: HashMap<(String, i64), Vec<CandidateTransaction>> = HashMap::new();
+        for r in rows {
+            let (cand, net_qty) = r.map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
+            if let Some(qty) = net_qty {
+                let date = cand.transaction_date.clone();
+                by_key.entry((date, qty)).or_default().push(cand);
+            }
+        }
+        Ok(by_key)
+    }
+
     fn candidate_details(
         conn: &Connection,
         book_id: i64,
@@ -941,13 +1021,13 @@ impl ReconciliationService {
         amount_minor: i64,
     ) -> Result<Vec<CandidateTransaction>> {
         let mut stmt = conn
-            .prepare(
-                "SELECT DISTINCT t.id, t.kind, t.transaction_date, t.currency_code,
+            .prepare_cached(
+                "SELECT t.id, t.kind, t.transaction_date, t.currency_code,
                         t.description, COALESCE(p.name, '') AS payee_name
                  FROM transactions t
-                 JOIN entries e ON e.transaction_id=t.id AND e.book_id=t.book_id
+                 CROSS JOIN entries e ON e.transaction_id=t.id AND +e.book_id=t.book_id
                  LEFT JOIN payees p ON p.id=t.payee_id AND p.book_id=t.book_id
-                 WHERE t.book_id=?1 AND e.account_id=?2 AND t.transaction_date=?3
+                 WHERE t.book_id=?1 AND t.transaction_date=?3 AND +e.account_id=?2
                    AND t.kind <> 'REVERSAL'
                    AND NOT EXISTS (
                        SELECT 1 FROM transactions r

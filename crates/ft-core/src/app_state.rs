@@ -66,13 +66,16 @@ impl AppStateService {
         let accounts = AccountService::list_accounts(db, book.id, true)?;
         let conn = db.connection()?;
 
-        // Single query for all balance-account native balances (avoids N queries).
+        // Sum entries only for ASSET/LIABILITY balance accounts (skips INCOME/EXPENSE/EQUITY rows).
         let mut bal_stmt = conn
             .prepare(
-                "SELECT account_id, COALESCE(SUM(quantity_minor), 0)
-                 FROM entries
-                 WHERE book_id = ?1
-                 GROUP BY account_id",
+                "SELECT a.id, COALESCE((
+                     SELECT SUM(e.quantity_minor)
+                     FROM entries e
+                     WHERE e.book_id = a.book_id AND e.account_id = a.id
+                 ), 0)
+                 FROM accounts a
+                 WHERE a.book_id = ?1 AND a.type IN ('ASSET', 'LIABILITY')",
             )
             .map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
         let mut balances: HashMap<i64, i64> = HashMap::new();
@@ -111,13 +114,23 @@ impl AppStateService {
             });
         }
 
+        // Use `idx_transactions_book_date` to find the 100th-newest date cutoff first so
+        // SQLite never scans and temp-sorts the entire book history to fetch the latest 100 rows.
         let mut tx_stmt = conn
             .prepare(
-                "SELECT t.id, t.kind, t.transaction_date, t.transaction_time, t.currency_code,
+                "WITH cutoff AS (
+                     SELECT transaction_date AS d
+                     FROM transactions
+                     WHERE book_id = ?1
+                     ORDER BY transaction_date DESC
+                     LIMIT 1 OFFSET 99
+                 )
+                 SELECT t.id, t.kind, t.transaction_date, t.transaction_time, t.currency_code,
                         t.description, t.reverses_transaction_id, p.name AS payee_name
                  FROM transactions t
                  LEFT JOIN payees p ON p.id = t.payee_id
                  WHERE t.book_id = ?1
+                   AND t.transaction_date >= COALESCE((SELECT d FROM cutoff), '')
                  ORDER BY t.transaction_date DESC, COALESCE(t.transaction_time, '') DESC, t.id DESC
                  LIMIT 100",
             )

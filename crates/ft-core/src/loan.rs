@@ -201,6 +201,31 @@ impl LoanService {
             .map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
         drop(stmt);
 
+        // Batch native balances for active unlinked liability accounts in one query (avoids N queries).
+        let mut bal_stmt = conn
+            .prepare(
+                "SELECT a.id, COALESCE((
+                     SELECT SUM(e.quantity_minor)
+                     FROM entries e
+                     WHERE e.book_id = a.book_id AND e.account_id = a.id
+                 ), 0)
+                 FROM accounts a
+                 WHERE a.book_id = ?1 AND a.type = 'LIABILITY' AND a.placeholder = 0 AND a.archived = 0",
+            )
+            .map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
+        let mut liability_balances: std::collections::HashMap<i64, i64> =
+            std::collections::HashMap::new();
+        let brows = bal_stmt
+            .query_map([book_id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })
+            .map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
+        for row in brows {
+            let (aid, bal) = row.map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
+            liability_balances.insert(aid, bal);
+        }
+        drop(bal_stmt);
+
         let interest_accounts: Vec<LoanInterestAccount> = accounts
             .iter()
             .filter(|a| a.account_type == AccountType::Expense && !a.placeholder && !a.archived)
@@ -222,7 +247,7 @@ impl LoanService {
             let Some(ref ccy) = liab.currency_code else {
                 continue;
             };
-            let native = AccountService::native_balance(db, book_id, liab.id)?;
+            let native = *liability_balances.get(&liab.id).unwrap_or(&0);
             if native > 0 {
                 continue;
             }

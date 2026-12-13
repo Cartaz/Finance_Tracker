@@ -128,6 +128,16 @@ impl Database {
         Ok(spec)
     }
 
+    /// Monotonic revision token `(local_total_changes, external_data_version)` that advances
+    /// whenever any write commits on this connection OR on another/worker connection.
+    pub fn freshness_token(&self) -> Result<(u64, i64)> {
+        let conn = self.connection()?;
+        let ext_ver: i64 = conn
+            .pragma_query_value(None, "data_version", |r| r.get(0))
+            .map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
+        Ok((conn.total_changes(), ext_ver))
+    }
+
     pub fn integrity_check(&self) -> Result<()> {
         let conn = self.connection()?;
         let res: String = conn

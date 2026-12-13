@@ -820,3 +820,28 @@ fn test_budget_fail_closed_and_correction_boundary() {
     let rev = LedgerService::create_reversal(&db, book_id, tx_eur.id, "2026-02-15", None).unwrap();
     assert!(LedgerService::create_reversal(&db, book_id, rev.id, "2026-02-16", None).is_err());
 }
+
+#[test]
+fn test_database_freshness_token_tracks_local_and_external_writes() {
+    let (dir, db, book_id) = open_fresh_db();
+    let db_path = dir.path().join("finance.db");
+
+    let t0 = db.freshness_token().unwrap();
+    // Read-only queries keep the token stable.
+    let _ = AccountService::list_accounts(&db, book_id, true).unwrap();
+    assert_eq!(db.freshness_token().unwrap(), t0);
+
+    // Local write advances `total_changes`.
+    FxService::set_rate(&db, book_id, "USD", "2026-01-10", "0.91").unwrap();
+    let t1 = db.freshness_token().unwrap();
+    assert_ne!(t1, t0);
+
+    // Write from an independent connection (like a background worker) advances `data_version`.
+    let mut worker_db = Database::new(&db_path);
+    worker_db.open().unwrap();
+    FxService::set_rate(&worker_db, book_id, "USD", "2026-01-11", "0.92").unwrap();
+    worker_db.close();
+
+    let t2 = db.freshness_token().unwrap();
+    assert_ne!(t2, t1);
+}

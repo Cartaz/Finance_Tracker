@@ -5,7 +5,9 @@ use iced::widget::{
     text_input,
 };
 use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding, Shadow};
-use suite_ui::{ThemeTokens, neu_inset_sdf, neu_raised_soft, neu_raised_strong, styles};
+use suite_ui::{ThemeTokens, styles};
+
+use crate::neu::{neu_inset_sdf, neu_raised_soft, neu_raised_strong};
 
 pub const DANGER: Color = Color::from_rgb(1.0, 107.0 / 255.0, 107.0 / 255.0);
 pub const LINE: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.05);
@@ -224,6 +226,29 @@ pub fn section_tabs<'a, Message: Clone + 'a>(
     r.into()
 }
 
+/// Opaque `ThemeTokens::SURFACE` style for `text_input` inside an `overlay_bevel` inset wrapper:
+/// triggers `tiny-skia`'s `memset2d` fast path instead of blending `Color::TRANSPARENT` over
+/// every pixel with `SourceOver`.
+fn fast_neu_text_input(theme: &iced::Theme, status: text_input::Status) -> text_input::Style {
+    let mut s = styles::neu_text_input(theme, status);
+    s.background = Background::Color(ThemeTokens::SURFACE);
+    s
+}
+
+/// Opaque `ThemeTokens::SURFACE` style for `pick_list` inside an `overlay_bevel` inset wrapper:
+/// triggers `tiny-skia`'s `memset2d` fast path and avoids cubic-Bezier tessellation when closed.
+fn fast_neu_pick_list(
+    theme: &iced::Theme,
+    status: iced::widget::pick_list::Status,
+) -> iced::widget::pick_list::Style {
+    let mut s = styles::neu_pick_list(theme, status);
+    s.background = Background::Color(ThemeTokens::SURFACE);
+    if !matches!(status, iced::widget::pick_list::Status::Opened { .. }) {
+        s.border.radius = 0.0.into();
+    }
+    s
+}
+
 /// Labeled inset text field matching `InputField.qml` / `DateField.qml` / `TimeField.qml`.
 pub fn input_field<'a, Message: Clone + 'a>(
     label: &'a str,
@@ -236,11 +261,12 @@ pub fn input_field<'a, Message: Clone + 'a>(
         .size(14)
         .padding(Padding::from([8.0, 12.0]))
         .width(Length::Fill)
-        .style(styles::neu_text_input);
+        .style(fast_neu_text_input);
 
     let boxed = neu_inset_sdf(inp)
         .radius(ThemeTokens::SMALL_RADIUS)
         .depth(3.0)
+        .overlay_bevel(true)
         .width(Length::Fill)
         .height(Length::Fixed(38.0));
 
@@ -266,12 +292,13 @@ pub fn choice_field<'a, Message: Clone + 'a>(
     .text_size(14)
     .padding(Padding::from([8.0, 12.0]))
     .width(Length::Fill)
-    .style(styles::neu_pick_list)
+    .style(fast_neu_pick_list)
     .menu_style(styles::neu_pick_list_menu);
 
     let boxed = neu_inset_sdf(pl)
         .radius(ThemeTokens::SMALL_RADIUS)
         .depth(3.0)
+        .overlay_bevel(true)
         .width(Length::Fill)
         .height(Length::Fixed(38.0));
 
@@ -409,6 +436,97 @@ pub fn bounded_list<'a, Message: 'a>(
         .height(Length::Shrink)
         .style(styles::neu_scrollbar)
         .into_element_bounded(max_height)
+}
+
+/// Geometry and chunking configuration for [`windowed_list_with_config`].
+#[derive(Debug, Clone, Copy)]
+pub struct WindowedListConfig<'a> {
+    pub max_height: f32,
+    pub empty_text: &'a str,
+    pub total_count: usize,
+    pub scroll_y: f32,
+    pub est_row_height: f32,
+    pub window_step: usize,
+}
+
+/// Viewport-windowed bounded scrollable list for long tables (e.g. 100-row transactions,
+/// 100-row reconciliation batches, 200+ loan installments, forecast occurrences).
+/// Renders only visible rows plus an overscan buffer while preserving exact total scroll height.
+pub fn windowed_list<'a, Message: 'a>(
+    max_height: f32,
+    empty_text: &'a str,
+    total_count: usize,
+    scroll_y: f32,
+    est_row_height: f32,
+    on_scroll: impl Fn(f32) -> Message + 'a,
+    render_item: impl FnMut(usize) -> Element<'a, Message>,
+) -> Element<'a, Message> {
+    windowed_list_with_config(
+        WindowedListConfig {
+            max_height,
+            empty_text,
+            total_count,
+            scroll_y,
+            est_row_height,
+            window_step: 8,
+        },
+        on_scroll,
+        render_item,
+    )
+}
+
+/// Viewport-windowed bounded scrollable list with caller-tuned chunk quantization step.
+pub fn windowed_list_with_config<'a, Message: 'a>(
+    cfg: WindowedListConfig<'a>,
+    on_scroll: impl Fn(f32) -> Message + 'a,
+    mut render_item: impl FnMut(usize) -> Element<'a, Message>,
+) -> Element<'a, Message> {
+    if cfg.total_count == 0 {
+        return empty_box(cfg.empty_text);
+    }
+    const VIRTUALIZE_THRESHOLD: usize = 24;
+    if cfg.total_count <= VIRTUALIZE_THRESHOLD {
+        let items: Vec<Element<'a, Message>> = (0..cfg.total_count).map(&mut render_item).collect();
+        return bounded_list(cfg.max_height, cfg.empty_text, items);
+    }
+
+    let step = cfg.window_step.max(1);
+    let row_h = cfg.est_row_height.max(24.0);
+    let visible_count = (cfg.max_height / row_h).ceil() as usize + 1;
+    let first_visible = (cfg.scroll_y.max(0.0) / row_h).floor() as usize;
+    // Quantize the rendered slice to `step`-row chunks so normal scrolling keeps
+    // stable child indices in iced's widget Tree without re-shaping text every tick.
+    let anchor = (first_visible / step) * step;
+    let start = anchor.saturating_sub(step).min(cfg.total_count);
+    let end = (anchor + visible_count + step).min(cfg.total_count);
+
+    let mut children: Vec<Element<'a, Message>> = Vec::with_capacity(end - start + 2);
+    if start > 0 {
+        children.push(
+            Space::new()
+                .width(Length::Fill)
+                .height(Length::Fixed(start as f32 * row_h))
+                .into(),
+        );
+    }
+    for idx in start..end {
+        children.push(render_item(idx));
+    }
+    if end < cfg.total_count {
+        children.push(
+            Space::new()
+                .width(Length::Fill)
+                .height(Length::Fixed((cfg.total_count - end) as f32 * row_h))
+                .into(),
+        );
+    }
+
+    let col = Column::with_children(children).width(Length::Fill);
+    scrollable(col)
+        .height(Length::Shrink)
+        .on_scroll(move |vp| on_scroll(vp.absolute_offset().y))
+        .style(styles::neu_scrollbar)
+        .into_element_bounded(cfg.max_height)
 }
 
 trait BoundedExt<'a, Message> {

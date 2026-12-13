@@ -1,5 +1,7 @@
 //! Finance Tracker native Rust Wayland desktop application (`iced` + `tiny-skia`).
 
+mod neu;
+mod root;
 mod state;
 mod views;
 mod widgets;

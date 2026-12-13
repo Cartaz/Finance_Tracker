@@ -4,17 +4,19 @@ use ft_core::app_state::TransactionView;
 use ft_core::reporting::MissingFx;
 use iced::widget::{Column, Row, Space, column, container, row, scrollable, stack, text};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Shadow};
-use suite_ui::{
-    ThemeTokens, neu_inset_sdf, neu_raised_soft, neu_raised_strong, styles, window_root,
-};
+use suite_ui::{ThemeTokens, styles};
+
+use crate::neu::{neu_inset_sdf, neu_raised_soft, neu_raised_strong};
+use crate::root::app_window_root;
 
 use crate::state::{
-    FinanceApp, Message, ModalState, Page, account_type_label, freq_label, kind_label,
+    FinanceApp, ListKey, Message, ModalState, Page, account_type_label, freq_label, kind_label,
     tx_amount_text, tx_flow_text,
 };
 use crate::widgets::{
-    CARD_PAD, DANGER, FONT_BOLD, FONT_EXTRA_BOLD, GAP, accent_note, action_btn, bounded_list, card,
-    check_field, choice_field, data_row, input_field, metric_card, note, section_tabs,
+    CARD_PAD, DANGER, FONT_BOLD, FONT_EXTRA_BOLD, GAP, WindowedListConfig, accent_note, action_btn,
+    bounded_list, card, check_field, choice_field, data_row, input_field, metric_card, note,
+    section_tabs, windowed_list, windowed_list_with_config,
 };
 
 impl FinanceApp {
@@ -34,17 +36,25 @@ impl FinanceApp {
                 .into()
         };
 
-        let mut layers: Vec<Element<'_, Message>> = vec![base];
-
-        if let Some((ref msg, bad, _)) = self.toast {
-            layers.push(self.view_toast(msg, bad));
-        }
+        // Keep the toast slot at a stable stack index so showing/dismissing a toast
+        // never changes `layers.len()` and only damages the small toast rect (~1.5% of viewport).
+        let toast_layer: Element<'_, Message> = match self.toast {
+            Some((ref msg, bad, _)) => self.view_toast(msg, bad),
+            None => Space::new()
+                .width(Length::Shrink)
+                .height(Length::Shrink)
+                .into(),
+        };
+        let mut layers: Vec<Element<'_, Message>> = vec![base, toast_layer];
 
         if let Some(ref modal) = self.modal {
             layers.push(self.view_modal(modal));
         }
 
-        window_root(stack(layers).width(Length::Fill).height(Length::Fill)).into()
+        app_window_root(
+            self.redraw_epoch,
+            stack(layers).width(Length::Fill).height(Length::Fill),
+        )
     }
 
     fn view_boot_error<'a>(&'a self, err: &'a str) -> Element<'a, Message> {
@@ -200,11 +210,39 @@ impl FinanceApp {
             .height(Length::Fill);
 
         // ---- Right Content Area ----
+        // Render the maintenance notice in a fixed-height center slot of `top_bar` so toggling
+        // maintenance mode never shifts `scroller` vertically or forces a 100% viewport repaint.
+        let maintenance_slot: Element<'_, Message> = if self.maintenance {
+            let banner_txt = container(
+                text("Operazione sui dati in corso… le modifiche sono temporaneamente bloccate.")
+                    .size(12)
+                    .font(FONT_BOLD)
+                    .color(ThemeTokens::ACCENT),
+            )
+            .padding(Padding::from([0.0, 14.0]))
+            .height(Length::Fixed(32.0))
+            .center_y(Length::Fill);
+            neu_inset_sdf(banner_txt)
+                .radius(ThemeTokens::CONTROL_RADIUS)
+                .depth(3.0)
+                .selected(true)
+                .focused(true)
+                .height(Length::Fixed(32.0))
+                .into()
+        } else {
+            Space::new()
+                .width(Length::Shrink)
+                .height(Length::Fixed(32.0))
+                .into()
+        };
+
         let top_bar = row![
             text(self.page.kicker())
                 .size(11)
                 .font(FONT_EXTRA_BOLD)
                 .color(ThemeTokens::ACCENT),
+            Space::new().width(Length::Fill),
+            maintenance_slot,
             Space::new().width(Length::Fill),
             action_btn(
                 "Aggiorna",
@@ -225,31 +263,11 @@ impl FinanceApp {
         })
         .width(Length::Fill);
 
-        let mut right_col = Column::new()
+        let right_col = Column::new()
             .spacing(16)
             .width(Length::Fill)
             .height(Length::Fill)
             .push(top_bar);
-
-        if self.maintenance {
-            let banner_txt = container(
-                text("Operazione sui dati in corso… le modifiche sono temporaneamente bloccate.")
-                    .size(12)
-                    .font(FONT_BOLD)
-                    .color(ThemeTokens::ACCENT),
-            )
-            .width(Length::Fill)
-            .height(Length::Fixed(42.0))
-            .center_x(Length::Fill)
-            .center_y(Length::Fill);
-            right_col = right_col.push(
-                neu_inset_sdf(banner_txt)
-                    .radius(ThemeTokens::CONTROL_RADIUS)
-                    .selected(true)
-                    .focused(true)
-                    .width(Length::Fill),
-            );
-        }
 
         let page_body = match self.page {
             Page::Dashboard => self.view_dashboard(),
@@ -271,7 +289,7 @@ impl FinanceApp {
         .width(Length::Fill)
         .style(styles::neu_scrollbar);
 
-        right_col = right_col.push(scroller);
+        let right_col = right_col.push(scroller);
 
         let shell = row![sidebar, right_col]
             .spacing(24)
@@ -662,26 +680,26 @@ impl FinanceApp {
             column![tabs, form].spacing(12),
         );
 
-        let tx_items: Vec<Element<'_, Message>> = self
-            .snapshot
-            .as_ref()
-            .map(|s| {
-                s.transactions
-                    .iter()
-                    .map(|t| self.view_tx_row(t, true))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let tx_list = if let Some(s) = self.snapshot.as_ref() {
+            let txs = &s.transactions;
+            windowed_list(
+                700.0,
+                "Nessuna transazione.",
+                txs.len(),
+                self.list_scroll_y[ListKey::Transactions as usize],
+                92.0,
+                |y| Message::ListScrolled(ListKey::Transactions, y),
+                |idx| self.view_tx_row(&txs[idx], true),
+            )
+        } else {
+            bounded_list(700.0, "Nessuna transazione.", Vec::new())
+        };
 
         let right = card(
             "",
             "Transazioni",
             false,
-            column![
-                note("Ultime 100 transazioni del book."),
-                bounded_list(700.0, "Nessuna transazione.", tx_items),
-            ]
-            .spacing(10),
+            column![note("Ultime 100 transazioni del book."), tx_list].spacing(10),
         );
 
         row![
@@ -1219,43 +1237,48 @@ impl FinanceApp {
             })
             .unwrap_or_default();
 
-        let o_items: Vec<Element<'_, Message>> = self
-            .fc_report
-            .as_ref()
-            .map(|r| {
-                r.occurrences
-                    .iter()
-                    .map(|o| {
-                        let val = if o.direction == "TRANSFER" {
+        let occ_list = if let Some(r) = self.fc_report.as_ref() {
+            let occs = &r.occurrences;
+            windowed_list(
+                420.0,
+                "Nessuna occorrenza prevista.",
+                occs.len(),
+                self.list_scroll_y[ListKey::ForecastOccurrences as usize],
+                54.0,
+                |y| Message::ListScrolled(ListKey::ForecastOccurrences, y),
+                |idx| {
+                    let o = &occs[idx];
+                    let val = if o.direction == "TRANSFER" {
+                        self.fmt_money(Some(o.amount_minor), &o.currency)
+                    } else {
+                        self.fmt_money(o.base_amount_minor, ccy)
+                    };
+                    let sub = if o.currency != ccy {
+                        format!(
+                            "{} · origine {}",
+                            o.kind,
                             self.fmt_money(Some(o.amount_minor), &o.currency)
-                        } else {
-                            self.fmt_money(o.base_amount_minor, ccy)
-                        };
-                        let sub = if o.currency != ccy {
-                            format!(
-                                "{} · origine {}",
-                                o.kind,
-                                self.fmt_money(Some(o.amount_minor), &o.currency)
-                            )
-                        } else {
-                            o.kind.clone()
-                        };
-                        data_row(
-                            if o.description.is_empty() {
-                                &o.kind
-                            } else {
-                                &o.description
-                            },
-                            sub,
-                            format!("{} · {}", o.due_date, o.direction),
-                            val,
-                            ThemeTokens::TEXT,
-                            Vec::new(),
                         )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+                    } else {
+                        o.kind.clone()
+                    };
+                    data_row(
+                        if o.description.is_empty() {
+                            &o.kind
+                        } else {
+                            &o.description
+                        },
+                        sub,
+                        format!("{} · {}", o.due_date, o.direction),
+                        val,
+                        ThemeTokens::TEXT,
+                        Vec::new(),
+                    )
+                },
+            )
+        } else {
+            bounded_list(420.0, "Nessuna occorrenza prevista.", Vec::new())
+        };
 
         col = col.push(
             row![
@@ -1266,13 +1289,8 @@ impl FinanceApp {
                     bounded_list(420.0, "Nessun flusso programmato nel periodo.", b_items)
                 ))
                 .width(Length::FillPortion(1)),
-                container(card(
-                    "",
-                    "Occorrenze previste",
-                    false,
-                    bounded_list(420.0, "Nessuna occorrenza prevista.", o_items)
-                ))
-                .width(Length::FillPortion(1)),
+                container(card("", "Occorrenze previste", false, occ_list))
+                    .width(Length::FillPortion(1)),
             ]
             .spacing(GAP)
             .width(Length::Fill),
@@ -1525,30 +1543,35 @@ impl FinanceApp {
                 .as_ref()
                 .map(|p| p.currency.as_str())
                 .unwrap_or(&sel.currency);
-            let plan_rows: Vec<Element<'_, Message>> = self
-                .loan_plan
-                .as_ref()
-                .map(|p| {
-                    p.rows
-                        .iter()
-                        .map(|r| {
-                            data_row(
-                                format!("#{} · {}", r.installment_number, r.due_date),
-                                format!(
-                                    "Capitale {} · Interessi {} · {}",
-                                    self.fmt_money(Some(r.principal_minor), plan_ccy),
-                                    self.fmt_money(Some(r.interest_minor), plan_ccy),
-                                    self.fmt_bps(Some(r.annual_rate_bps))
-                                ),
-                                "",
-                                self.fmt_money(Some(r.payment_minor), plan_ccy),
-                                ThemeTokens::TEXT,
-                                Vec::new(),
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            let plan_list = if let Some(p) = self.loan_plan.as_ref() {
+                let rows = &p.rows;
+                windowed_list(
+                    260.0,
+                    "Nessuna rata residua.",
+                    rows.len(),
+                    self.list_scroll_y[ListKey::LoanPlan as usize],
+                    54.0,
+                    |y| Message::ListScrolled(ListKey::LoanPlan, y),
+                    |idx| {
+                        let r = &rows[idx];
+                        data_row(
+                            format!("#{} · {}", r.installment_number, r.due_date),
+                            format!(
+                                "Capitale {} · Interessi {} · {}",
+                                self.fmt_money(Some(r.principal_minor), plan_ccy),
+                                self.fmt_money(Some(r.interest_minor), plan_ccy),
+                                self.fmt_bps(Some(r.annual_rate_bps))
+                            ),
+                            "",
+                            self.fmt_money(Some(r.payment_minor), plan_ccy),
+                            ThemeTokens::TEXT,
+                            Vec::new(),
+                        )
+                    },
+                )
+            } else {
+                bounded_list(260.0, "Nessuna rata residua.", Vec::new())
+            };
 
             let rev_rows: Vec<Element<'_, Message>> = self
                 .loan_revisions
@@ -1565,10 +1588,15 @@ impl FinanceApp {
                 })
                 .collect();
 
-            let pay_rows: Vec<Element<'_, Message>> = self
-                .loan_payments
-                .iter()
-                .map(|pm| {
+            let pay_list = windowed_list(
+                220.0,
+                "Nessuna rata registrata.",
+                self.loan_payments.len(),
+                self.list_scroll_y[ListKey::LoanPayments as usize],
+                54.0,
+                |y| Message::ListScrolled(ListKey::LoanPayments, y),
+                |idx| {
+                    let pm = &self.loan_payments[idx];
                     data_row(
                         format!("#{} · {}", pm.installment_number, pm.due_date),
                         format!(
@@ -1583,8 +1611,8 @@ impl FinanceApp {
                         ThemeTokens::TEXT,
                         Vec::new(),
                     )
-                })
-                .collect();
+                },
+            );
 
             dcol = dcol
                 .push(
@@ -1593,7 +1621,7 @@ impl FinanceApp {
                         .font(FONT_BOLD)
                         .color(ThemeTokens::TEXT),
                 )
-                .push(bounded_list(260.0, "Nessuna rata residua.", plan_rows));
+                .push(plan_list);
             if let Some(ref p) = self.loan_plan {
                 dcol = dcol.push(note(format!(
                     "Interessi residui previsti: {}",
@@ -1617,7 +1645,7 @@ impl FinanceApp {
                     .font(FONT_BOLD)
                     .color(ThemeTokens::TEXT),
             )
-            .push(bounded_list(220.0, "Nessuna rata registrata.", pay_rows))
+            .push(pay_list)
             .into()
         } else {
             note("Seleziona un prestito.")
@@ -1950,10 +1978,20 @@ impl FinanceApp {
         let mut rows_body = Column::new().spacing(10).width(Length::Fill);
         if let Some(bid) = self.import_batch_id {
             const EMPTY_OPTS: &[crate::widgets::ChoiceOption] = &[];
-            let row_els: Vec<Element<'_, Message>> = self
-                .import_rows
-                .iter()
-                .map(|r| {
+            let rows_list = windowed_list_with_config(
+                WindowedListConfig {
+                    max_height: 560.0,
+                    empty_text: "Nessuna riga.",
+                    total_count: self.import_rows.len(),
+                    scroll_y: self.list_scroll_y[ListKey::ImportRows as usize],
+                    est_row_height: 96.0,
+                    // Heavy rows (2 pick_lists each): 3-row chunks keep ~10-13 live rows (~1.7-2.2x viewport)
+                    // instead of 16, cutting pick_list layout cost and cosmic-text buffer RAM.
+                    window_step: 3,
+                },
+                |y| Message::ListScrolled(ListKey::ImportRows, y),
+                |idx| {
+                    let r = &self.import_rows[idx];
                     let resolved =
                         matches!(r.review_state.as_str(), "MATCHED" | "POSTED" | "IGNORED");
                     let blocked = matches!(
@@ -1963,12 +2001,12 @@ impl FinanceApp {
                     let k_opts = self
                         .opt_import_row_kinds
                         .get(&r.id)
-                        .map(Vec::as_slice)
+                        .map(|opts| opts.as_ref())
                         .unwrap_or(EMPTY_OPTS);
                     let c_opts = self
                         .opt_import_row_counters
                         .get(&r.id)
-                        .map(Vec::as_slice)
+                        .map(|opts| opts.as_ref())
                         .unwrap_or(EMPTY_OPTS);
                     let can_post = !resolved && !blocked && !k_opts.is_empty();
                     let rid = r.id;
@@ -2053,10 +2091,10 @@ impl FinanceApp {
                         ThemeTokens::TEXT,
                         acts,
                     )
-                })
-                .collect();
+                },
+            );
 
-            rows_body = rows_body.push(bounded_list(560.0, "Nessuna riga.", row_els));
+            rows_body = rows_body.push(rows_list);
             rows_body = rows_body.push(
                 row![
                     action_btn(
@@ -2197,6 +2235,7 @@ impl FinanceApp {
             .radius(ThemeTokens::CONTROL_RADIUS)
             .selected(!bad)
             .focused(!bad)
+            .opaque_plate(true)
             .width(Length::Fixed(420.0));
 
         container(box_el)
@@ -2287,6 +2326,7 @@ impl FinanceApp {
         let dlg = neu_raised_strong(dlg_content)
             .radius(ThemeTokens::CARD_RADIUS)
             .padding(Padding::new(CARD_PAD + 4.0))
+            .opaque_plate(true)
             .width(Length::Fixed(480.0));
 
         container(dlg)

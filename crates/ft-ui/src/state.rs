@@ -1,14 +1,16 @@
 //! Application state, messages, controller wiring, background tasks and subscriptions.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{Datelike, Local, NaiveDate};
 use ft_core::AppPaths;
 use ft_core::app_state::{AccountView, AppSnapshot, TransactionView};
-use ft_core::backup::{BackupController, BackupInfo, BackupService, RestorePlan};
+use ft_core::backup::{
+    BackupController, BackupInfo, BackupService, MANAGED_BACKUP_RETENTION, RestorePlan,
+};
 use ft_core::budget::BudgetPeriodStatus;
 use ft_core::controller::{AppController, InitialState, ScheduledView};
 use ft_core::database::Database;
@@ -18,7 +20,9 @@ use ft_core::loan::{
     AmortizationPlan, LoanCreationCapabilities, LoanPaymentRecord, LoanRateRevision, LoanStatus,
 };
 use ft_core::payee::PayeeSuggestion;
-use ft_core::reconciliation::{ImportBatch, ImportResult, ImportRowView, ReconciliationService};
+use ft_core::reconciliation::{
+    DEFAULT_BATCH_LIST_LIMIT, ImportBatch, ImportResult, ImportRowView, ReconciliationService,
+};
 use ft_core::reporting::{AccountHistoryReport, DashboardReport};
 use ft_core::settings::SettingsStore;
 use ft_domain::{AccountType, format_money, format_percent_bps, shift_months};
@@ -28,6 +32,15 @@ use tracing::{error, info};
 use crate::widgets::ChoiceOption;
 
 const IMPORT_PAGE_SIZE: i64 = 100;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListKey {
+    Transactions = 0,
+    ImportRows = 1,
+    LoanPlan = 2,
+    LoanPayments = 3,
+    ForecastOccurrences = 4,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -90,11 +103,61 @@ pub enum ModalState {
 }
 
 #[derive(Debug, Clone)]
+pub struct CsvImportBundle {
+    pub result: ImportResult,
+    pub batches: Vec<ImportBatch>,
+    pub rows: Vec<ImportRowView>,
+}
+
+/// Runs CSV import + reconciliation batch/page preload on a background worker DB connection
+/// so `BgOutcome::CsvImported` updates UI state with zero SQLite work on the UI thread.
+pub fn run_csv_import_worker(
+    db_path: &Path,
+    book_id: i64,
+    account_id: i64,
+    source_name: &str,
+    csv_path: &Path,
+    review_mode: &str,
+) -> Result<CsvImportBundle, String> {
+    let mut worker_db = Database::new(db_path);
+    worker_db.open().map_err(|e| e.to_string())?;
+    let outcome = (|| -> Result<CsvImportBundle, String> {
+        let result = ReconciliationService::import_csv_file(
+            &worker_db,
+            book_id,
+            account_id,
+            source_name,
+            csv_path,
+            review_mode,
+        )
+        .map_err(|e| e.to_string())?;
+        let batches =
+            ReconciliationService::list_batches(&worker_db, book_id, DEFAULT_BATCH_LIST_LIMIT)
+                .map_err(|e| e.to_string())?;
+        let rows = ReconciliationService::batch_rows(
+            &worker_db,
+            book_id,
+            result.batch_id,
+            0,
+            Some(IMPORT_PAGE_SIZE + 1),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(CsvImportBundle {
+            result,
+            batches,
+            rows,
+        })
+    })();
+    worker_db.close();
+    outcome
+}
+
+#[derive(Debug, Clone)]
 pub enum BgOutcome {
     BackupCreated(Result<BackupInfo, String>),
     BackupExported(Option<Result<BackupInfo, String>>),
     RestorePrepared(Option<Result<RestorePlan, String>>),
-    CsvImported(Option<Result<ImportResult, String>>),
+    CsvImported(Option<Result<CsvImportBundle, String>>),
 }
 
 #[derive(Debug, Clone)]
@@ -102,6 +165,7 @@ pub enum Message {
     // Shell & lifecycle
     RetryBoot,
     SelectPage(Page),
+    ListScrolled(ListKey, f32),
     RefreshAll,
     DismissToast(u64),
     ModalInputChanged(String),
@@ -254,6 +318,28 @@ pub enum Message {
     FxSubmit,
 }
 
+type DbFreshToken = (i64, u64, i64);
+
+/// Tracks canonical SQLite freshness tokens (`AppController::db_freshness_token`) + active query
+/// filters for read-only page views so unchanged page switches avoid redundant SQLite scans while
+/// automatically invalidating on any local, background-worker, or external DB write.
+#[derive(Debug, Default)]
+struct PageFreshness {
+    dashboard: Option<(DbFreshToken, String, String, String)>,
+    budgets: Option<(DbFreshToken, String)>,
+    forecast: Option<(DbFreshToken, String, String, String)>,
+    loans: Option<(DbFreshToken, Option<i64>)>,
+    scheduled: Option<DbFreshToken>,
+    fx_rates: Option<DbFreshToken>,
+    reconciliation: Option<(DbFreshToken, Option<i64>, i64)>,
+}
+
+impl PageFreshness {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
 pub struct FinanceApp {
     pub paths: AppPaths,
     pub controller: Option<AppController>,
@@ -266,6 +352,8 @@ pub struct FinanceApp {
     pub busy: bool,
     pub maintenance: bool,
     pub page: Page,
+    pub redraw_epoch: u32,
+    pub list_scroll_y: [f32; 5],
     pub toast: Option<(String, bool, u64)>,
     toast_seq: u64,
     pub modal: Option<ModalState>,
@@ -427,8 +515,9 @@ pub struct FinanceApp {
     pub opt_sched_counters: Vec<ChoiceOption>,
     pub opt_sched_freqs: Vec<ChoiceOption>,
     pub opt_review_modes: Vec<ChoiceOption>,
-    pub opt_import_row_kinds: HashMap<i64, Vec<ChoiceOption>>,
-    pub opt_import_row_counters: HashMap<i64, Vec<ChoiceOption>>,
+    pub opt_import_row_kinds: HashMap<i64, Arc<[ChoiceOption]>>,
+    pub opt_import_row_counters: HashMap<i64, Arc<[ChoiceOption]>>,
+    fresh: PageFreshness,
 }
 
 impl FinanceApp {
@@ -455,6 +544,8 @@ impl FinanceApp {
             busy: false,
             maintenance: false,
             page: Page::Dashboard,
+            redraw_epoch: 0,
+            list_scroll_y: [0.0; 5],
             toast: None,
             toast_seq: 0,
             modal: None,
@@ -626,6 +717,7 @@ impl FinanceApp {
             ],
             opt_import_row_kinds: HashMap::new(),
             opt_import_row_counters: HashMap::new(),
+            fresh: PageFreshness::default(),
         };
         app.refresh_opening_directions();
         app.boot();
@@ -793,8 +885,9 @@ impl FinanceApp {
             self.acc_currency = s.book.base_currency_code.clone();
         }
         self.rebuild_common_options();
+        self.fresh.clear();
         if self.has_book() {
-            let _ = self.reload_active_page();
+            let _ = self.reload_active_page(true);
         }
         Ok(())
     }
@@ -802,7 +895,8 @@ impl FinanceApp {
     fn apply_new_snapshot(&mut self, snap: AppSnapshot) {
         self.snapshot = Some(snap);
         self.rebuild_common_options();
-        let _ = self.reload_active_page();
+        self.fresh.clear();
+        let _ = self.reload_active_page(true);
     }
 
     fn rebuild_common_options(&mut self) {
@@ -940,19 +1034,79 @@ impl FinanceApp {
         keep_or_first(&mut self.cat_parent, &self.opt_cat_parents);
     }
 
-    fn reload_active_page(&mut self) -> ft_domain::Result<()> {
+    fn current_db_token(&self) -> Option<DbFreshToken> {
+        self.controller
+            .as_ref()
+            .and_then(|c| c.db_freshness_token().ok())
+    }
+
+    fn reload_active_page(&mut self, force: bool) -> ft_domain::Result<()> {
         if !self.has_book() {
             return Ok(());
         }
+        let tok = if force { None } else { self.current_db_token() };
         match self.page {
-            Page::Dashboard => self.reload_dashboard(),
+            Page::Dashboard => {
+                if let Some(t) = tok
+                    && self.dash_report.is_some()
+                    && self.fresh.dashboard.as_ref().is_some_and(|(ft, s, e, a)| {
+                        *ft == t
+                            && s == &self.dash_start
+                            && e == &self.dash_end
+                            && a == &self.dash_as_of
+                    })
+                {
+                    return Ok(());
+                }
+                self.reload_dashboard()
+            }
             Page::Transactions => Ok(()),
             Page::Accounts => Ok(()),
-            Page::Budgets => self.reload_budgets(),
-            Page::Forecast => self.reload_forecast(),
-            Page::Loans => self.reload_loans(),
-            Page::Scheduled => self.reload_scheduled(),
-            Page::Tools => self.reload_tools(),
+            Page::Budgets => {
+                if let Some(t) = tok
+                    && self.budget_status.is_some()
+                    && self
+                        .fresh
+                        .budgets
+                        .as_ref()
+                        .is_some_and(|(ft, p)| *ft == t && p == &self.budget_period)
+                {
+                    return Ok(());
+                }
+                self.reload_budgets()
+            }
+            Page::Forecast => {
+                if let Some(t) = tok
+                    && self.fc_report.is_some()
+                    && self.fresh.forecast.as_ref().is_some_and(|(ft, s, e, g)| {
+                        *ft == t
+                            && s == &self.fc_start
+                            && e == &self.fc_end
+                            && g == &self.fc_granularity
+                    })
+                {
+                    return Ok(());
+                }
+                self.reload_forecast()
+            }
+            Page::Loans => {
+                if let Some(t) = tok
+                    && self.loan_caps.is_some()
+                    && self.fresh.loans == Some((t, self.selected_loan_id))
+                {
+                    return Ok(());
+                }
+                self.reload_loans()
+            }
+            Page::Scheduled => {
+                if let Some(t) = tok
+                    && self.fresh.scheduled == Some(t)
+                {
+                    return Ok(());
+                }
+                self.reload_scheduled()
+            }
+            Page::Tools => self.reload_tools(force),
         }
     }
 
@@ -960,8 +1114,17 @@ impl FinanceApp {
         let Some(ctrl) = self.controller.as_ref() else {
             return Ok(());
         };
+        let tok = ctrl.db_freshness_token().ok();
         self.dash_report =
             Some(ctrl.dashboard(&self.dash_start, &self.dash_end, &self.dash_as_of)?);
+        self.fresh.dashboard = tok.map(|t| {
+            (
+                t,
+                self.dash_start.clone(),
+                self.dash_end.clone(),
+                self.dash_as_of.clone(),
+            )
+        });
         Ok(())
     }
 
@@ -969,6 +1132,7 @@ impl FinanceApp {
         let Some(ctrl) = self.controller.as_ref() else {
             return Ok(());
         };
+        let tok = ctrl.db_freshness_token().ok();
         let st = ctrl.budget_status(&self.budget_period)?;
         self.opt_budget_targets = st
             .targets
@@ -986,6 +1150,7 @@ impl FinanceApp {
             .collect();
         keep_or_first(&mut self.budget_category, &self.opt_budget_targets);
         self.budget_status = Some(st);
+        self.fresh.budgets = tok.map(|t| (t, self.budget_period.clone()));
         Ok(())
     }
 
@@ -993,7 +1158,16 @@ impl FinanceApp {
         let Some(ctrl) = self.controller.as_ref() else {
             return Ok(());
         };
+        let tok = ctrl.db_freshness_token().ok();
         self.fc_report = Some(ctrl.forecast(&self.fc_start, &self.fc_end, &self.fc_granularity)?);
+        self.fresh.forecast = tok.map(|t| {
+            (
+                t,
+                self.fc_start.clone(),
+                self.fc_end.clone(),
+                self.fc_granularity.clone(),
+            )
+        });
         Ok(())
     }
 
@@ -1001,6 +1175,7 @@ impl FinanceApp {
         let Some(ctrl) = self.controller.as_ref() else {
             return Ok(());
         };
+        let tok = ctrl.db_freshness_token().ok();
         let caps = ctrl.loan_capabilities()?;
         let loans = ctrl.list_loans()?;
         self.opt_loan_liabilities = caps
@@ -1036,6 +1211,7 @@ impl FinanceApp {
             self.loan_payments.clear();
             self.loan_revisions.clear();
         }
+        self.fresh.loans = tok.map(|t| (t, self.selected_loan_id));
         Ok(())
     }
 
@@ -1110,6 +1286,10 @@ impl FinanceApp {
             return Ok(());
         };
         let changed = self.selected_loan_id != Some(loan_id) || self.loan_var_eff_date.is_empty();
+        if self.selected_loan_id != Some(loan_id) {
+            self.list_scroll_y[ListKey::LoanPlan as usize] = 0.0;
+            self.list_scroll_y[ListKey::LoanPayments as usize] = 0.0;
+        }
         self.selected_loan_id = Some(loan_id);
         self.loan_plan = Some(ctrl.loan_plan(loan_id)?);
         self.loan_payments = ctrl.loan_payments(loan_id)?;
@@ -1127,19 +1307,51 @@ impl FinanceApp {
         let Some(ctrl) = self.controller.as_ref() else {
             return Ok(());
         };
+        let tok = ctrl.db_freshness_token().ok();
         self.schedules = ctrl.list_scheduled_transactions()?;
+        self.fresh.scheduled = tok;
         Ok(())
     }
 
-    fn reload_tools(&mut self) -> ft_domain::Result<()> {
+    fn reload_backups(&mut self) -> ft_domain::Result<()> {
         self.backups = self.backup_ctrl.list_backups()?;
+        Ok(())
+    }
+
+    fn reload_fx_rates(&mut self) -> ft_domain::Result<()> {
         let Some(ctrl) = self.controller.as_ref() else {
             return Ok(());
         };
+        let tok = ctrl.db_freshness_token().ok();
         self.fx_rates = ctrl.list_fx_rates()?;
+        self.fresh.fx_rates = tok;
+        Ok(())
+    }
+
+    fn reload_reconciliation(&mut self) -> ft_domain::Result<()> {
+        let Some(ctrl) = self.controller.as_ref() else {
+            return Ok(());
+        };
+        let tok = ctrl.db_freshness_token().ok();
         self.import_batches = ctrl.list_import_batches()?;
         if let Some(bid) = self.import_batch_id {
             self.load_import_batch(bid, self.import_page_index)?;
+        }
+        self.fresh.reconciliation = tok.map(|t| (t, self.import_batch_id, self.import_page_index));
+        Ok(())
+    }
+
+    fn reload_tools(&mut self, force: bool) -> ft_domain::Result<()> {
+        self.reload_backups()?;
+        let tok = if force { None } else { self.current_db_token() };
+        if tok.is_none() || self.fresh.fx_rates != tok {
+            self.reload_fx_rates()?;
+        }
+        if tok.is_none()
+            || self.fresh.reconciliation
+                != tok.map(|t| (t, self.import_batch_id, self.import_page_index))
+        {
+            self.reload_reconciliation()?;
         }
         Ok(())
     }
@@ -1148,50 +1360,107 @@ impl FinanceApp {
         let Some(ctrl) = self.controller.as_ref() else {
             return Ok(());
         };
-        let mut rows = ctrl.import_batch_rows(
+        let rows = ctrl.import_batch_rows(
             batch_id,
             page_idx * IMPORT_PAGE_SIZE,
             Some(IMPORT_PAGE_SIZE + 1),
         )?;
+        self.apply_import_batch_rows(batch_id, page_idx, rows);
+        Ok(())
+    }
+
+    fn apply_import_batch_rows(
+        &mut self,
+        batch_id: i64,
+        page_idx: i64,
+        mut rows: Vec<ImportRowView>,
+    ) {
+        let batch_changed = self.import_batch_id != Some(batch_id);
+        let page_changed = self.import_page_index != page_idx;
+        if batch_changed || page_changed {
+            self.list_scroll_y[ListKey::ImportRows as usize] = 0.0;
+        }
         self.import_batch_id = Some(batch_id);
         self.import_page_index = page_idx;
         self.import_has_next = rows.len() > IMPORT_PAGE_SIZE as usize;
         rows.truncate(IMPORT_PAGE_SIZE as usize);
+        if batch_changed {
+            let active_ids: std::collections::HashSet<i64> = rows.iter().map(|r| r.id).collect();
+            self.import_row_kind.retain(|id, _| active_ids.contains(id));
+            self.import_row_counter
+                .retain(|id, _| active_ids.contains(id));
+        }
         self.import_rows = rows;
         self.rebuild_import_row_options();
-        Ok(())
+        self.redraw_epoch = self.redraw_epoch.wrapping_add(1);
     }
 
     fn rebuild_import_row_options(&mut self) {
         self.opt_import_row_kinds.clear();
         self.opt_import_row_counters.clear();
-        let rows_snapshot = self.import_rows.clone();
-        for row in &rows_snapshot {
-            let mut kinds: Vec<String> = row.posting_capabilities.keys().cloned().collect();
-            kinds.sort();
-            let k_opts: Vec<ChoiceOption> = kinds
+        // Memoize `id_options` by allowed-account slice across rows in the batch and share
+        // `Arc<[ChoiceOption]>` slices so 100 rows allocate ~70 strings instead of ~7,000.
+        let mut counter_cache: HashMap<Vec<i64>, Arc<[ChoiceOption]>> = HashMap::new();
+        let mut kind_cache: HashMap<Vec<String>, Arc<[ChoiceOption]>> = HashMap::new();
+        for row_idx in 0..self.import_rows.len() {
+            self.rebuild_import_row_at(row_idx, &mut kind_cache, &mut counter_cache);
+        }
+    }
+
+    fn rebuild_single_import_row_options(&mut self, row_id: i64) {
+        let Some(row_idx) = self.import_rows.iter().position(|r| r.id == row_id) else {
+            return;
+        };
+        let mut kind_cache = HashMap::new();
+        let mut counter_cache = HashMap::new();
+        self.rebuild_import_row_at(row_idx, &mut kind_cache, &mut counter_cache);
+    }
+
+    fn rebuild_import_row_at(
+        &mut self,
+        row_idx: usize,
+        kind_cache: &mut HashMap<Vec<String>, Arc<[ChoiceOption]>>,
+        counter_cache: &mut HashMap<Vec<i64>, Arc<[ChoiceOption]>>,
+    ) {
+        let row_id = self.import_rows[row_idx].id;
+        let mut kinds: Vec<String> = self.import_rows[row_idx]
+            .posting_capabilities
+            .keys()
+            .cloned()
+            .collect();
+        kinds.sort();
+        let k_opts = Arc::clone(kind_cache.entry(kinds).or_insert_with_key(|ks| {
+            let built: Vec<ChoiceOption> = ks
                 .iter()
                 .map(|k| ChoiceOption::new(k, kind_label(k)))
                 .collect();
-            let sel_kind = self
-                .import_row_kind
-                .entry(row.id)
-                .or_insert_with(|| k_opts.first().map(|o| o.value.clone()).unwrap_or_default());
-            keep_or_first(sel_kind, &k_opts);
-            let allowed_ids = row
-                .posting_capabilities
-                .get(sel_kind.as_str())
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let c_opts = self.id_options(allowed_ids);
-            let sel_cnt = self
-                .import_row_counter
-                .entry(row.id)
-                .or_insert_with(|| c_opts.first().map(|o| o.value.clone()).unwrap_or_default());
-            keep_or_first(sel_cnt, &c_opts);
-            self.opt_import_row_kinds.insert(row.id, k_opts);
-            self.opt_import_row_counters.insert(row.id, c_opts);
-        }
+            Arc::from(built)
+        }));
+        let sel_kind = self
+            .import_row_kind
+            .entry(row_id)
+            .or_insert_with(|| k_opts.first().map(|o| o.value.clone()).unwrap_or_default());
+        keep_or_first(sel_kind, &k_opts);
+        let sel_kind_val = sel_kind.clone();
+        let allowed_ids: Vec<i64> = self.import_rows[row_idx]
+            .posting_capabilities
+            .get(sel_kind_val.as_str())
+            .cloned()
+            .unwrap_or_default();
+        let c_opts = if let Some(cached) = counter_cache.get(&allowed_ids) {
+            Arc::clone(cached)
+        } else {
+            let built: Arc<[ChoiceOption]> = Arc::from(self.id_options(&allowed_ids));
+            counter_cache.insert(allowed_ids, Arc::clone(&built));
+            built
+        };
+        let sel_cnt = self
+            .import_row_counter
+            .entry(row_id)
+            .or_insert_with(|| c_opts.first().map(|o| o.value.clone()).unwrap_or_default());
+        keep_or_first(sel_cnt, &c_opts);
+        self.opt_import_row_kinds.insert(row_id, k_opts);
+        self.opt_import_row_counters.insert(row_id, c_opts);
     }
 
     fn reject_if_maintenance(&mut self) -> Option<Task<Message>> {
@@ -1209,10 +1478,17 @@ impl FinanceApp {
                 Task::none()
             }
             Message::SelectPage(p) => {
+                if self.page != p {
+                    self.list_scroll_y = [0.0; 5];
+                }
                 self.page = p;
-                if let Err(err) = self.reload_active_page() {
+                if let Err(err) = self.reload_active_page(false) {
                     return self.show_toast(err.to_string(), true);
                 }
+                Task::none()
+            }
+            Message::ListScrolled(key, y) => {
+                self.list_scroll_y[key as usize] = y.max(0.0);
                 Task::none()
             }
             Message::RefreshAll => {
@@ -2286,7 +2562,7 @@ impl FinanceApp {
             }
             Message::ImportRowKindSelected(row_id, kind) => {
                 self.import_row_kind.insert(row_id, kind);
-                self.rebuild_import_row_options();
+                self.rebuild_single_import_row_options(row_id);
                 Task::none()
             }
             Message::ImportRowCounterSelected(row_id, cnt) => {
@@ -2304,7 +2580,7 @@ impl FinanceApp {
                     .and_then(|c| c.link_import_row(row_id, tx_id).map_err(|e| e.to_string()));
                 match res {
                     Ok(_) => {
-                        let _ = self.reload_tools();
+                        let _ = self.reload_reconciliation();
                         self.show_toast("Riconciliazione aggiornata", false)
                     }
                     Err(msg) => self.show_toast(msg, true),
@@ -2351,7 +2627,7 @@ impl FinanceApp {
                     .and_then(|c| c.ignore_import_row(row_id).map_err(|e| e.to_string()));
                 match res {
                     Ok(_) => {
-                        let _ = self.reload_tools();
+                        let _ = self.reload_reconciliation();
                         self.show_toast("Riconciliazione aggiornata", false)
                     }
                     Err(msg) => self.show_toast(msg, true),
@@ -2384,7 +2660,7 @@ impl FinanceApp {
                 match res {
                     Ok(_) => {
                         self.fx_rate.clear();
-                        let _ = self.reload_tools();
+                        let _ = self.reload_fx_rates();
                         self.show_toast("Tasso FX salvato", false)
                     }
                     Err(msg) => self.show_toast(msg, true),
@@ -2532,19 +2808,14 @@ impl FinanceApp {
                     return BgOutcome::CsvImported(None);
                 };
                 let res = tokio::task::spawn_blocking(move || {
-                    let mut worker_db = Database::new(&db_path);
-                    worker_db.open().map_err(|e| e.to_string())?;
-                    let res = ReconciliationService::import_csv_file(
-                        &worker_db,
+                    run_csv_import_worker(
+                        &db_path,
                         book_id,
                         account_id,
                         &source_name,
                         &csv_path,
                         &review_mode,
                     )
-                    .map_err(|e| e.to_string());
-                    worker_db.close();
-                    res
                 })
                 .await
                 .unwrap_or_else(|e| Err(format!("worker error: {e}")));
@@ -2558,14 +2829,21 @@ impl FinanceApp {
         self.busy = false;
         self.maintenance = false;
         match outcome {
-            BgOutcome::BackupCreated(Ok(_)) => {
-                let _ = self.reload_tools();
+            BgOutcome::BackupCreated(Ok(info)) => {
+                if let Some(existing) = self.backups.iter_mut().find(|b| b.name == info.name) {
+                    *existing = info;
+                } else {
+                    self.backups.push(info);
+                }
+                self.backups
+                    .sort_by(|a, b| b.modified_utc.cmp(&a.modified_utc));
+                self.backups.truncate(MANAGED_BACKUP_RETENTION);
                 self.show_toast("Backup locale creato", false)
             }
             BgOutcome::BackupCreated(Err(e)) => self.show_toast(e, true),
             BgOutcome::BackupExported(None) => Task::none(),
             BgOutcome::BackupExported(Some(Ok(_))) => {
-                let _ = self.reload_tools();
+                let _ = self.reload_backups();
                 self.show_toast("Backup esportato", false)
             }
             BgOutcome::BackupExported(Some(Err(e))) => self.show_toast(e, true),
@@ -2601,12 +2879,17 @@ impl FinanceApp {
             }
             BgOutcome::CsvImported(None) => Task::none(),
             BgOutcome::CsvImported(Some(Err(e))) => self.show_toast(e, true),
-            BgOutcome::CsvImported(Some(Ok(res))) => {
-                self.import_batch_id = Some(res.batch_id);
-                self.import_page_index = 0;
+            BgOutcome::CsvImported(Some(Ok(bundle))) => {
                 self.tools_tab = 1;
-                let _ = self.reload_tools();
-                self.show_toast(format!("Importate {} righe", res.row_count), false)
+                self.import_batches = bundle.batches;
+                self.apply_import_batch_rows(bundle.result.batch_id, 0, bundle.rows);
+                self.fresh.reconciliation = self
+                    .current_db_token()
+                    .map(|t| (t, self.import_batch_id, self.import_page_index));
+                self.show_toast(
+                    format!("Importate {} righe", bundle.result.row_count),
+                    false,
+                )
             }
         }
     }

@@ -488,43 +488,45 @@ impl PayeeService {
             return Ok(Vec::new());
         }
 
-        let placeholders = vec!["?"; matched.len()].join(",");
-        let stats_sql = format!(
-            "SELECT t.payee_id,
-                    COUNT(t.id) AS usage_count,
-                    MAX(t.transaction_date || COALESCE('T' || t.transaction_time, '')) AS last_used
-             FROM transactions t
-             WHERE t.book_id = ?1
-               AND t.payee_id IN ({placeholders})
-               AND t.kind <> 'REVERSAL'
-               AND NOT EXISTS (
-                   SELECT 1 FROM transactions r
-                   WHERE r.book_id = t.book_id AND r.reverses_transaction_id = t.id
-               )
-             GROUP BY t.payee_id"
-        );
-        let mut bind_vals: Vec<i64> = Vec::with_capacity(1 + matched.len());
-        bind_vals.push(book_id);
-        bind_vals.extend(matched.iter().map(|(_, id, _, _)| *id));
-
-        let mut stats_stmt = conn
-            .prepare(&stats_sql)
-            .map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
+        // Usage stats only for matched payees, in bounded chunks so huge books never exceed
+        // SQLite's bound-parameter limit (`SQLITE_MAX_VARIABLE_NUMBER`).
+        const STATS_CHUNK: usize = 500;
         let mut usage_map: HashMap<i64, (i64, Option<String>)> =
             HashMap::with_capacity(matched.len());
-        let srows = stats_stmt
-            .query_map(rusqlite::params_from_iter(bind_vals.iter()), |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                ))
-            })
-            .map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
-        for r in srows {
-            let (pid, cnt, last_used) =
-                r.map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
-            usage_map.insert(pid, (cnt, last_used));
+        for chunk in matched.chunks(STATS_CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let stats_sql = format!(
+                "SELECT t.payee_id,
+                        COUNT(t.id) AS usage_count,
+                        MAX(t.transaction_date || COALESCE('T' || t.transaction_time, '')) AS last_used
+                 FROM transactions t
+                 WHERE t.book_id = ?1
+                   AND t.payee_id IN ({placeholders})
+                   AND t.kind <> 'REVERSAL'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM transactions r
+                       WHERE r.book_id = t.book_id AND r.reverses_transaction_id = t.id
+                   )
+                 GROUP BY t.payee_id"
+            );
+            let bind_vals = std::iter::once(book_id).chain(chunk.iter().map(|(_, id, _, _)| *id));
+            let mut stats_stmt = conn
+                .prepare(&stats_sql)
+                .map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
+            let srows = stats_stmt
+                .query_map(rusqlite::params_from_iter(bind_vals), |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                })
+                .map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
+            for r in srows {
+                let (pid, cnt, last_used) =
+                    r.map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
+                usage_map.insert(pid, (cnt, last_used));
+            }
         }
 
         let mut ranked: Vec<(u8, PayeeSuggestion)> = matched

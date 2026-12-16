@@ -1,5 +1,7 @@
 //! Account management, hierarchy checks, balances and archive guards (`core/account_service.py`).
 
+use std::collections::HashMap;
+
 use chrono::Local;
 use ft_domain::{AccountType, FinanceError, Result, parse_iso_date, parse_iso_time};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -388,6 +390,39 @@ impl AccountService {
             )
             .map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
         Ok(value)
+    }
+
+    /// Native balances of the balance accounts of `book_id` in a single query (same definition as
+    /// [`Self::native_balance_on`]), restricted to `only` when given. Non-balance account types
+    /// yield an empty map.
+    pub fn native_balances(
+        db: &Database,
+        book_id: i64,
+        only: Option<AccountType>,
+    ) -> Result<HashMap<i64, i64>> {
+        if only.is_some_and(|t| !t.is_balance()) {
+            return Ok(HashMap::new());
+        }
+        let conn = db.connection()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT a.id, COALESCE((
+                     SELECT SUM(e.quantity_minor)
+                     FROM entries e
+                     WHERE e.book_id = a.book_id AND e.account_id = a.id
+                 ), 0)
+                 FROM accounts a
+                 WHERE a.book_id = ?1 AND a.type IN ('ASSET', 'LIABILITY')
+                   AND (?2 IS NULL OR a.type = ?2)",
+            )
+            .map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![book_id, only.map(AccountType::as_str)], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })
+            .map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
+        rows.collect::<std::result::Result<HashMap<_, _>, _>>()
+            .map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))
     }
 
     fn ensure_book_exists(conn: &Connection, book_id: i64) -> Result<()> {

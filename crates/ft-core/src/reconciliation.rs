@@ -24,6 +24,47 @@ const MAX_CSV_BYTES: usize = 10_000_000;
 const MAX_CSV_ROWS: usize = 10_000;
 pub const DEFAULT_BATCH_LIST_LIMIT: i64 = 50;
 
+/// Single definition of reconciliation-candidate eligibility shared by the per-row and batch
+/// queries: a non-reversal, non-reversed transaction posting to account `?2` in book `?1` that
+/// is neither linked to nor already matched by an import row of that account. The arguments
+/// add result columns, the date predicate (over `?3`/`?4`) and an optional `HAVING` clause.
+macro_rules! candidate_sql {
+    ($extra_cols:literal, $date_filter:literal, $having:literal) => {
+        concat!(
+            "SELECT t.id, t.kind, t.transaction_date, t.currency_code,
+                    t.description, COALESCE(p.name, '') AS payee_name",
+            $extra_cols,
+            "
+             FROM transactions t
+             CROSS JOIN entries e ON e.transaction_id=t.id AND +e.book_id=t.book_id
+             LEFT JOIN payees p ON p.id=t.payee_id AND p.book_id=t.book_id
+             WHERE t.book_id=?1 AND ",
+            $date_filter,
+            " AND +e.account_id=?2
+               AND t.kind <> 'REVERSAL'
+               AND NOT EXISTS (
+                   SELECT 1 FROM transactions r
+                   WHERE r.book_id=t.book_id AND r.reverses_transaction_id=t.id
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM reconciliation_links l
+                   WHERE l.book_id=t.book_id AND l.account_id=?2 AND l.transaction_id=t.id
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM import_rows r
+                   JOIN import_batches b ON b.id=r.batch_id AND b.book_id=r.book_id
+                   WHERE r.book_id=t.book_id AND b.account_id=?2
+                     AND r.matched_transaction_id=t.id
+                     AND r.review_state IN ('MATCHED', 'POSTED')
+               )
+             GROUP BY t.id ",
+            $having,
+            "
+             ORDER BY t.id"
+        )
+    };
+}
+
 const TERMINAL_STATES: [&str; 3] = ["MATCHED", "POSTED", "IGNORED"];
 const BLOCKED_POST_STATES: [&str; 2] = ["OUTSIDE_TRACKING", "TRACKING_AMBIGUOUS"];
 
@@ -444,7 +485,8 @@ impl ReconciliationService {
         } else {
             HashMap::new()
         };
-        let mut caps_cache: HashMap<(String, bool), HashMap<String, Vec<i64>>> = HashMap::new();
+        // Posting capabilities depend only on currency and amount sign (`PostingPolicy`).
+        let mut caps_cache: HashMap<(String, i64), HashMap<String, Vec<i64>>> = HashMap::new();
         for r in raw_rows {
             let RawBatchRow {
                 id,
@@ -463,7 +505,7 @@ impl ReconciliationService {
                 .unwrap_or_default();
             let eff_state = Self::effective_state(&stored_state, candidates.len());
             let caps = caps_cache
-                .entry((ccy.clone(), amt < 0))
+                .entry((ccy.clone(), amt.signum()))
                 .or_insert_with(|| {
                     Self::posting_capabilities(source_account_id, &ccy, amt, &accounts)
                 })
@@ -950,6 +992,19 @@ impl ReconciliationService {
         caps
     }
 
+    fn candidate_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CandidateTransaction> {
+        Ok(CandidateTransaction {
+            id: r.get(0)?,
+            kind: r.get(1)?,
+            transaction_date: r.get(2)?,
+            currency_code: r.get(3)?,
+            description: r.get(4)?,
+            payee_name: r.get(5)?,
+        })
+    }
+
+    /// Batch form of [`Self::candidate_details`]: every eligible candidate dated within
+    /// `[min_date, max_date]`, keyed by `(transaction_date, net quantity on the account)`.
     fn candidates_for_date_range(
         conn: &Connection,
         book_id: i64,
@@ -958,48 +1013,15 @@ impl ReconciliationService {
         max_date: &str,
     ) -> Result<HashMap<(String, i64), Vec<CandidateTransaction>>> {
         let mut stmt = conn
-            .prepare_cached(
-                "SELECT t.id, t.kind, t.transaction_date, t.currency_code,
-                        t.description, COALESCE(p.name, '') AS payee_name,
-                        SUM(e.quantity_minor) AS net_qty
-                 FROM transactions t
-                 CROSS JOIN entries e ON e.transaction_id=t.id AND +e.book_id=t.book_id
-                 LEFT JOIN payees p ON p.id=t.payee_id AND p.book_id=t.book_id
-                 WHERE t.book_id=?1 AND t.transaction_date BETWEEN ?2 AND ?3
-                   AND +e.account_id=?4
-                   AND t.kind <> 'REVERSAL'
-                   AND NOT EXISTS (
-                       SELECT 1 FROM transactions r
-                       WHERE r.book_id=t.book_id AND r.reverses_transaction_id=t.id
-                   )
-                   AND NOT EXISTS (
-                       SELECT 1 FROM reconciliation_links l
-                       WHERE l.book_id=t.book_id AND l.account_id=?4 AND l.transaction_id=t.id
-                   )
-                   AND NOT EXISTS (
-                       SELECT 1 FROM import_rows r
-                       JOIN import_batches b ON b.id=r.batch_id AND b.book_id=r.book_id
-                       WHERE r.book_id=t.book_id AND b.account_id=?4
-                         AND r.matched_transaction_id=t.id
-                         AND r.review_state IN ('MATCHED', 'POSTED')
-                   )
-                 GROUP BY t.id
-                 ORDER BY t.id",
-            )
+            .prepare_cached(candidate_sql!(
+                ", SUM(e.quantity_minor) AS net_qty",
+                "t.transaction_date BETWEEN ?3 AND ?4",
+                ""
+            ))
             .map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
         let rows = stmt
-            .query_map(params![book_id, min_date, max_date, account_id], |r| {
-                Ok((
-                    CandidateTransaction {
-                        id: r.get(0)?,
-                        kind: r.get(1)?,
-                        transaction_date: r.get(2)?,
-                        currency_code: r.get(3)?,
-                        description: r.get(4)?,
-                        payee_name: r.get(5)?,
-                    },
-                    r.get::<_, Option<i64>>(6)?,
-                ))
+            .query_map(params![book_id, account_id, min_date, max_date], |r| {
+                Ok((Self::candidate_from_row(r)?, r.get::<_, Option<i64>>(6)?))
             })
             .map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
         let mut by_key: HashMap<(String, i64), Vec<CandidateTransaction>> = HashMap::new();
@@ -1013,6 +1035,8 @@ impl ReconciliationService {
         Ok(by_key)
     }
 
+    /// Eligible candidates on `transaction_date` whose net quantity on the account equals
+    /// `amount_minor`.
     fn candidate_details(
         conn: &Connection,
         book_id: i64,
@@ -1021,61 +1045,20 @@ impl ReconciliationService {
         amount_minor: i64,
     ) -> Result<Vec<CandidateTransaction>> {
         let mut stmt = conn
-            .prepare_cached(
-                "SELECT t.id, t.kind, t.transaction_date, t.currency_code,
-                        t.description, COALESCE(p.name, '') AS payee_name
-                 FROM transactions t
-                 CROSS JOIN entries e ON e.transaction_id=t.id AND +e.book_id=t.book_id
-                 LEFT JOIN payees p ON p.id=t.payee_id AND p.book_id=t.book_id
-                 WHERE t.book_id=?1 AND t.transaction_date=?3 AND +e.account_id=?2
-                   AND t.kind <> 'REVERSAL'
-                   AND NOT EXISTS (
-                       SELECT 1 FROM transactions r
-                       WHERE r.book_id=t.book_id AND r.reverses_transaction_id=t.id
-                   )
-                   AND NOT EXISTS (
-                       SELECT 1 FROM reconciliation_links l
-                       WHERE l.book_id=t.book_id AND l.account_id=?4 AND l.transaction_id=t.id
-                   )
-                   AND NOT EXISTS (
-                       SELECT 1 FROM import_rows r
-                       JOIN import_batches b ON b.id=r.batch_id AND b.book_id=r.book_id
-                       WHERE r.book_id=t.book_id AND b.account_id=?5
-                         AND r.matched_transaction_id=t.id
-                         AND r.review_state IN ('MATCHED', 'POSTED')
-                   )
-                 GROUP BY t.id
-                 HAVING SUM(e.quantity_minor)=?6
-                 ORDER BY t.id",
-            )
+            .prepare_cached(candidate_sql!(
+                "",
+                "t.transaction_date=?3",
+                "HAVING SUM(e.quantity_minor)=?4"
+            ))
             .map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
         let rows = stmt
             .query_map(
-                params![
-                    book_id,
-                    account_id,
-                    transaction_date,
-                    account_id,
-                    account_id,
-                    amount_minor
-                ],
-                |r| {
-                    Ok(CandidateTransaction {
-                        id: r.get(0)?,
-                        kind: r.get(1)?,
-                        transaction_date: r.get(2)?,
-                        currency_code: r.get(3)?,
-                        description: r.get(4)?,
-                        payee_name: r.get(5)?,
-                    })
-                },
+                params![book_id, account_id, transaction_date, amount_minor],
+                Self::candidate_from_row,
             )
             .map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?);
-        }
-        Ok(out)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))
     }
 
     fn transaction_is_compatible(
@@ -1394,4 +1377,118 @@ struct StoredImportRow {
     description: String,
     external_id: Option<String>,
     review_state: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::account_setup::{AccountSetupService, CreateBalanceAccountInput};
+    use crate::book::BookService;
+    use crate::category::CategoryService;
+
+    /// The batch candidate map must agree with the per-row query for every `(date, amount)`
+    /// key, including ties, multi-candidate keys, reversed and already-matched transactions.
+    #[test]
+    fn batch_candidates_match_per_row_candidates() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut db = Database::new(dir.path().join("finance.db"));
+        db.open().unwrap();
+        db.migrate().unwrap();
+        let book_id = BookService::create_personal_book(&db, "User", "Book", "EUR")
+            .unwrap()
+            .id;
+        let bank = AccountSetupService::create_balance_account(
+            &db,
+            CreateBalanceAccountInput {
+                book_id,
+                account_type: "ASSET",
+                name: "Bank",
+                currency_code: "EUR",
+                tracking_start_date: "2026-01-01",
+                tracking_start_time: None,
+                placeholder: false,
+                opening_balance_minor: Some(1_000_000),
+                opening_balance_direction: Some("POSITIVE"),
+            },
+        )
+        .unwrap();
+        let food =
+            CategoryService::create_category(&db, book_id, "EXPENSE", "Food", None, false).unwrap();
+        let conn = db.connection().unwrap();
+        let mut ids = Vec::new();
+        for i in 0..24_i64 {
+            let date = format!("2026-03-{:02}", 1 + i % 4);
+            let tx = LedgerService::create_expense_on(
+                conn,
+                book_id,
+                bank.id,
+                food.id,
+                500 + (i % 3) * 100,
+                "EUR",
+                &date,
+                None,
+                &format!("Spesa {i}"),
+            )
+            .unwrap();
+            ids.push(tx.id);
+        }
+        LedgerService::create_reversal(&db, book_id, ids[0], "2026-03-01", None).unwrap();
+        let csv = "date,amount,description\n2026-03-02,-6.00,Row A\n2026-03-03,-7.00,Row B\n";
+        let res = ReconciliationService::import_csv(
+            &db,
+            book_id,
+            bank.id,
+            "Bank",
+            csv,
+            "ASSISTED_REVIEW",
+        )
+        .unwrap();
+        let rows = ReconciliationService::batch_rows(&db, book_id, res.batch_id, 0, None).unwrap();
+        let matchable = rows
+            .iter()
+            .find(|r| r.candidates.len() == 1)
+            .or_else(|| rows.iter().find(|r| !r.candidates.is_empty()))
+            .unwrap();
+        ReconciliationService::link_existing(
+            &db,
+            book_id,
+            matchable.id,
+            matchable.candidates[0].id,
+        )
+        .unwrap();
+
+        let batch = ReconciliationService::candidates_for_date_range(
+            conn,
+            book_id,
+            bank.id,
+            "2026-03-01",
+            "2026-03-04",
+        )
+        .unwrap();
+        let mut checked = 0;
+        for day in 1..=4 {
+            let date = format!("2026-03-{day:02}");
+            for amount in [-500_i64, -600, -700, -800, 1_000_000] {
+                let single =
+                    ReconciliationService::candidate_details(conn, book_id, bank.id, &date, amount)
+                        .unwrap();
+                let from_batch = batch
+                    .get(&(date.clone(), amount))
+                    .cloned()
+                    .unwrap_or_default();
+                assert_eq!(single, from_batch, "date {date} amount {amount}");
+                checked += single.len();
+            }
+        }
+        assert!(checked > 10, "fixture must exercise multi-candidate keys");
+        let all_ids: Vec<i64> = batch.values().flatten().map(|c| c.id).collect();
+        assert!(
+            !all_ids.contains(&ids[0]),
+            "reversed transaction is not a candidate"
+        );
+        assert!(
+            !all_ids.contains(&matchable.candidates[0].id),
+            "already matched transaction is not a candidate"
+        );
+    }
 }

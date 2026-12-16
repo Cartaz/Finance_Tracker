@@ -37,14 +37,6 @@ fn epoch_marker(window: Rectangle, epoch: u32) -> Rectangle {
 }
 
 impl<Message> Widget<Message, iced::Theme, iced::Renderer> for CoalescedRoot<'_, Message> {
-    fn tag(&self) -> iced::advanced::widget::tree::Tag {
-        self.content.as_widget().tag()
-    }
-
-    fn state(&self) -> iced::advanced::widget::tree::State {
-        self.content.as_widget().state()
-    }
-
     fn children(&self) -> Vec<Tree> {
         vec![Tree::new(&self.content)]
     }

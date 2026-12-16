@@ -88,11 +88,45 @@ struct StyleKey {
     kind: NeuKind,
     radius_tenths: u16,
     depth_tenths: u16,
-    active: bool,
     selected: bool,
     border_rgba: Option<[u8; 4]>,
     /// Fixed height for horizontal 3-slice surfaces (`h <= 2 * corner_in`), or `0` for full 9-slice.
     fixed_h: u32,
+}
+
+impl StyleKey {
+    fn radius(&self) -> f32 {
+        self.radius_tenths as f32 / 10.0
+    }
+
+    fn depth(&self) -> f32 {
+        self.depth_tenths as f32 / 10.0
+    }
+
+    /// Outer margin (px) the surface paints beyond its layout bounds.
+    fn pad(&self) -> u32 {
+        match self.kind.shadow_params() {
+            Some(p) => p.pad,
+            None if self.selected => INSET_GLOW_PAD,
+            None => 0,
+        }
+    }
+
+    /// Inset bevel reach (px) inside the plate; beyond it the interior is pure `SURFACE`.
+    fn inset_reach(&self) -> u32 {
+        let decay = (self.depth() * 0.88).max(1.0);
+        ((decay * 3.9).ceil() as u32 + 2).max(if self.selected { 10 } else { 2 })
+    }
+
+    /// Inner margin (px) owned by each corner/endcap slice. Single source for both atlas
+    /// construction and draw-time slicing, so slices can never be positioned inconsistently.
+    fn corner_in(&self) -> u32 {
+        let r = self.radius().ceil() as u32;
+        match self.kind.shadow_params() {
+            Some(p) => r + p.max_offset + 1,
+            None => r + self.inset_reach(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -540,7 +574,6 @@ fn inset_pixel(
     y: f32,
     geom: BoxGeom,
     depth: f32,
-    active: bool,
     selected: bool,
     border_f: Option<[f32; 4]>,
 ) -> [u8; 4] {
@@ -548,10 +581,7 @@ fn inset_pixel(
     let sd = sd_round_rect(px, py, geom.bx, geom.by, geom.r);
 
     let decay = (depth * 0.88).max(1.0);
-    let reach = (decay * 3.9)
-        .ceil()
-        .max(if active || selected { 9.0 } else { 0.0 })
-        + 1.5;
+    let reach = (decay * 3.9).ceil().max(if selected { 9.0 } else { 0.0 }) + 1.5;
 
     // Deep interior is pure ThemeTokens::SURFACE — skip completely!
     if sd < -reach {
@@ -562,7 +592,7 @@ fn inset_pixel(
     let shadow_dark_a = 0.60_f32;
     let shadow_light_a = 0.09_f32;
     let accent_a = if selected { 0.075_f32 } else { 0.035_f32 };
-    let state_active = if active || selected { 1.0_f32 } else { 0.0_f32 };
+    let state_active = if selected { 1.0_f32 } else { 0.0_f32 };
     let inv_depth = 1.0 / decay;
     let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
 
@@ -573,9 +603,6 @@ fn inset_pixel(
         let g2 = (0.035 * shadow_coverage(sd + 1.0, 14.0)).clamp(0.0, 1.0);
         blend_over(&mut acc, 1.0, 0.4, 0.0, g1);
         blend_over(&mut acc, 1.0, 0.4, 0.0, g2);
-    } else if active {
-        let g = (0.035 * shadow_coverage(sd + 1.0, 9.0)).clamp(0.0, 1.0);
-        blend_over(&mut acc, 1.0, 0.4, 0.0, g);
     }
 
     let coverage = smoothstep(1.1, -0.8, sd);
@@ -609,7 +636,7 @@ fn inset_pixel(
         let surf_b = (surf * 255.0 + 0.5) as u8;
         let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
         if q(r_c) != surf_b || q(g_c) != surf_b || q(b_c) != surf_b || acc[3] > 0.002 {
-            if !active && !selected {
+            if !selected {
                 // Pure alpha-only black/white shading: mathematically identical over SURFACE
                 // while letting an overlay_bevel child's focus/open border shine cleanly through.
                 if dark_w > 0.0 {
@@ -643,10 +670,10 @@ fn inset_pixel(
 }
 
 fn build_raised_atlas(key: StyleKey, p: ShadowParams) -> SliceAtlas {
-    let r = key.radius_tenths as f32 / 10.0;
+    let r = key.radius();
     let border_f = key.border_rgba.map(rgba8_to_f32);
     let border_in: u32 = if border_f.is_some() { 2 } else { 1 };
-    let corner_in = r.ceil() as u32 + p.max_offset + 1;
+    let corner_in = key.corner_in();
     let edge = p.pad + border_in;
 
     if key.fixed_h > 0 {
@@ -743,17 +770,11 @@ fn build_raised_atlas(key: StyleKey, p: ShadowParams) -> SliceAtlas {
 }
 
 fn build_inset_atlas(key: StyleKey) -> SliceAtlas {
-    let r = key.radius_tenths as f32 / 10.0;
-    let depth = key.depth_tenths as f32 / 10.0;
-    let pad = if key.active || key.selected {
-        INSET_GLOW_PAD
-    } else {
-        0
-    };
-    let decay = (depth * 0.88).max(1.0);
-    let reach =
-        ((decay * 3.9).ceil() as u32 + 2).max(if key.active || key.selected { 10 } else { 2 });
-    let corner_in = r.ceil() as u32 + reach;
+    let r = key.radius();
+    let depth = key.depth();
+    let pad = key.pad();
+    let reach = key.inset_reach();
+    let corner_in = key.corner_in();
     let border_f = key.border_rgba.map(rgba8_to_f32);
 
     if key.fixed_h > 0 {
@@ -771,7 +792,7 @@ fn build_inset_atlas(key: StyleKey) -> SliceAtlas {
             by,
             r: eff_r,
         };
-        let px_fn = |x, y| inset_pixel(x, y, geom, depth, key.active, key.selected, border_f);
+        let px_fn = |x, y| inset_pixel(x, y, geom, depth, key.selected, border_f);
 
         let end_w = pad + corner_in;
         let tl = rasterize_trimmed_rect(0, 0, end_w, full_h, px_fn);
@@ -812,7 +833,7 @@ fn build_inset_atlas(key: StyleKey) -> SliceAtlas {
         by: bx,
         r: eff_r,
     };
-    let px_fn = |x, y| inset_pixel(x, y, geom, depth, key.active, key.selected, border_f);
+    let px_fn = |x, y| inset_pixel(x, y, geom, depth, key.selected, border_f);
 
     let corner_sz = pad + corner_in;
     let edge = pad + reach;
@@ -848,6 +869,51 @@ fn build_inset_atlas(key: StyleKey) -> SliceAtlas {
         bottom_profile,
         left_profile,
         right_profile,
+    }
+}
+
+fn build_atlas(key: StyleKey) -> SliceAtlas {
+    match key.kind.shadow_params() {
+        Some(p) => build_raised_atlas(key, p),
+        None => build_inset_atlas(key),
+    }
+}
+
+/// Rasterize a whole `w x h` surface (plus its outer pad) for sizes too small to 9/3-slice.
+fn rasterize_whole_surface(style: StyleKey, w: u32, h: u32) -> Option<TrimmedSlice> {
+    let pad = style.pad();
+    let r = style.radius();
+    let bf = style.border_rgba.map(rgba8_to_f32);
+    let (full_w, full_h) = (w + pad * 2, h + pad * 2);
+    match style.kind.shadow_params() {
+        Some(p) => {
+            let (bx, by) = (w as f32 * 0.5, h as f32 * 0.5);
+            let geom = BoxGeom {
+                cx: pad as f32 + bx,
+                cy: pad as f32 + by,
+                bx,
+                by,
+                r: r.min(bx).min(by),
+            };
+            rasterize_trimmed_rect(0, 0, full_w, full_h, |x, y| {
+                raised_pixel(x, y, geom, p, style.selected, bf)
+            })
+        }
+        None => {
+            let bx = (w as f32 * 0.5 - 0.75).max(1.0);
+            let by = (h as f32 * 0.5 - 0.75).max(1.0);
+            let geom = BoxGeom {
+                cx: pad as f32 + w as f32 * 0.5,
+                cy: pad as f32 + h as f32 * 0.5,
+                bx,
+                by,
+                r: r.min(bx).min(by),
+            };
+            let depth = style.depth();
+            rasterize_trimmed_rect(0, 0, full_w, full_h, |x, y| {
+                inset_pixel(x, y, geom, depth, style.selected, bf)
+            })
+        }
     }
 }
 
@@ -1095,7 +1161,6 @@ pub struct NeuSurface<'a, Message> {
     height: Length,
     opacity: f32,
     focused: bool,
-    active: bool,
     selected: bool,
     borderless: bool,
     opaque_plate: bool,
@@ -1118,7 +1183,6 @@ impl<'a, Message> NeuSurface<'a, Message> {
             height: Length::Shrink,
             opacity: 1.0,
             focused: false,
-            active: false,
             selected: false,
             borderless: false,
             opaque_plate: false,
@@ -1231,14 +1295,6 @@ pub fn neu_inset_sdf<'a, Message>(
 }
 
 impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a, Message> {
-    fn tag(&self) -> iced::advanced::widget::tree::Tag {
-        self.content.as_widget().tag()
-    }
-
-    fn state(&self) -> iced::advanced::widget::tree::State {
-        self.content.as_widget().state()
-    }
-
     fn children(&self) -> Vec<Tree> {
         vec![Tree::new(&self.content)]
     }
@@ -1396,170 +1452,52 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer> for NeuSurface<'a
             viewport: *viewport,
         };
 
-        if let Some(params) = self.kind.shadow_params() {
-            let corner_in = self.radius.ceil() as u32 + params.max_offset + 1;
-            let outer_bounds = Rectangle {
-                x: x0 - params.pad as f32,
-                y: y0 - params.pad as f32,
-                width: (w + params.pad * 2) as f32,
-                height: (h + params.pad * 2) as f32,
-            };
-            if outer_bounds.intersects(viewport) {
-                if w >= corner_in * 2 && h >= corner_in * 2 {
-                    let key = StyleKey {
-                        kind: self.kind,
-                        radius_tenths,
-                        depth_tenths: 0,
-                        active: false,
-                        selected: self.selected,
-                        border_rgba,
-                        fixed_h: 0,
-                    };
-                    NEU_CACHE.with(|c| {
-                        let mut cache = c.borrow_mut();
-                        let atlas =
-                            cache.get_or_build_atlas(key, || build_raised_atlas(key, params));
-                        blit.draw_atlas(&mut cache, &atlas, (x0, y0), (w, h));
-                    });
-                } else if w >= corner_in * 2 && h <= 96 {
-                    let key = StyleKey {
-                        kind: self.kind,
-                        radius_tenths,
-                        depth_tenths: 0,
-                        active: false,
-                        selected: self.selected,
-                        border_rgba,
-                        fixed_h: h,
-                    };
-                    NEU_CACHE.with(|c| {
-                        let mut cache = c.borrow_mut();
-                        let atlas =
-                            cache.get_or_build_atlas(key, || build_raised_atlas(key, params));
-                        blit.draw_atlas(&mut cache, &atlas, (x0, y0), (w, h));
-                    });
-                } else {
-                    let fkey = FallbackKey {
-                        style: StyleKey {
-                            kind: self.kind,
-                            radius_tenths,
-                            depth_tenths: 0,
-                            active: false,
-                            selected: self.selected,
-                            border_rgba,
-                            fixed_h: 0,
-                        },
-                        w,
-                        h,
-                    };
-                    let full_w = w + params.pad * 2;
-                    let full_h = h + params.pad * 2;
-                    let slice = NEU_CACHE.with(|c| {
-                        c.borrow_mut().get_or_build_fallback(fkey, || {
-                            let bx = w as f32 * 0.5;
-                            let by = h as f32 * 0.5;
-                            let geom = BoxGeom {
-                                cx: params.pad as f32 + bx,
-                                cy: params.pad as f32 + by,
-                                bx,
-                                by,
-                                r: self.radius.min(bx).min(by),
-                            };
-                            let bf = border_rgba.map(rgba8_to_f32);
-                            rasterize_trimmed_rect(0, 0, full_w, full_h, |x, y| {
-                                raised_pixel(x, y, geom, params, self.selected, bf)
-                            })
-                        })
-                    });
-                    blit.blit_trimmed(
-                        slice.as_ref(),
-                        x0 - params.pad as f32,
-                        y0 - params.pad as f32,
-                    );
-                }
-            }
-        } else {
-            let pad = if self.active || self.selected {
-                INSET_GLOW_PAD
+        let surface = StyleKey {
+            kind: self.kind,
+            radius_tenths,
+            depth_tenths,
+            selected: self.selected,
+            border_rgba,
+            fixed_h: 0,
+        };
+        let pad = surface.pad();
+        let outer_bounds = Rectangle {
+            x: x0 - pad as f32,
+            y: y0 - pad as f32,
+            width: (w + pad * 2) as f32,
+            height: (h + pad * 2) as f32,
+        };
+        if outer_bounds.intersects(viewport) {
+            let corner_in = surface.corner_in();
+            // Full 9-slice, horizontal 3-slice at a fixed height, or a whole-surface fallback.
+            let sliced_h = if w >= corner_in * 2 && h >= corner_in * 2 {
+                Some(0)
+            } else if w >= corner_in * 2 && h <= 96 {
+                Some(h)
             } else {
-                0
+                None
             };
-            let outer_bounds = Rectangle {
-                x: x0 - pad as f32,
-                y: y0 - pad as f32,
-                width: (w + pad * 2) as f32,
-                height: (h + pad * 2) as f32,
-            };
-            if outer_bounds.intersects(viewport) {
-                let decay = (self.depth * 0.88).max(1.0);
-                let reach = ((decay * 3.9).ceil() as u32 + 2)
-                    .max(if self.active || self.selected { 10 } else { 2 });
-                let corner_in = self.radius.ceil() as u32 + reach;
-                if w >= corner_in * 2 && h >= corner_in * 2 {
-                    let key = StyleKey {
-                        kind: NeuKind::InsetSdf,
-                        radius_tenths,
-                        depth_tenths,
-                        active: self.active,
-                        selected: self.selected,
-                        border_rgba,
-                        fixed_h: 0,
-                    };
-                    NEU_CACHE.with(|c| {
-                        let mut cache = c.borrow_mut();
-                        let atlas = cache.get_or_build_atlas(key, || build_inset_atlas(key));
+            NEU_CACHE.with(|c| {
+                let mut cache = c.borrow_mut();
+                match sliced_h {
+                    Some(fixed_h) => {
+                        let key = StyleKey { fixed_h, ..surface };
+                        let atlas = cache.get_or_build_atlas(key, || build_atlas(key));
                         blit.draw_atlas(&mut cache, &atlas, (x0, y0), (w, h));
-                    });
-                } else if w >= corner_in * 2 && h <= 96 {
-                    let key = StyleKey {
-                        kind: NeuKind::InsetSdf,
-                        radius_tenths,
-                        depth_tenths,
-                        active: self.active,
-                        selected: self.selected,
-                        border_rgba,
-                        fixed_h: h,
-                    };
-                    NEU_CACHE.with(|c| {
-                        let mut cache = c.borrow_mut();
-                        let atlas = cache.get_or_build_atlas(key, || build_inset_atlas(key));
-                        blit.draw_atlas(&mut cache, &atlas, (x0, y0), (w, h));
-                    });
-                } else {
-                    let fkey = FallbackKey {
-                        style: StyleKey {
-                            kind: NeuKind::InsetSdf,
-                            radius_tenths,
-                            depth_tenths,
-                            active: self.active,
-                            selected: self.selected,
-                            border_rgba,
-                            fixed_h: 0,
-                        },
-                        w,
-                        h,
-                    };
-                    let full_w = w + pad * 2;
-                    let full_h = h + pad * 2;
-                    let slice = NEU_CACHE.with(|c| {
-                        c.borrow_mut().get_or_build_fallback(fkey, || {
-                            let bx = (w as f32 * 0.5 - 0.75).max(1.0);
-                            let by = (h as f32 * 0.5 - 0.75).max(1.0);
-                            let geom = BoxGeom {
-                                cx: pad as f32 + w as f32 * 0.5,
-                                cy: pad as f32 + h as f32 * 0.5,
-                                bx,
-                                by,
-                                r: self.radius.min(bx).min(by),
-                            };
-                            let bf = border_rgba.map(rgba8_to_f32);
-                            rasterize_trimmed_rect(0, 0, full_w, full_h, |x, y| {
-                                inset_pixel(x, y, geom, self.depth, self.active, self.selected, bf)
-                            })
-                        })
-                    });
-                    blit.blit_trimmed(slice.as_ref(), x0 - pad as f32, y0 - pad as f32);
+                    }
+                    None => {
+                        let slice = cache.get_or_build_fallback(
+                            FallbackKey {
+                                style: surface,
+                                w,
+                                h,
+                            },
+                            || rasterize_whole_surface(surface, w, h),
+                        );
+                        blit.blit_trimmed(slice.as_ref(), x0 - pad as f32, y0 - pad as f32);
+                    }
                 }
-            }
+            });
         }
 
         if !self.overlay_bevel
@@ -1653,7 +1591,6 @@ mod tests {
             },
             3.0,
             false,
-            false,
             None,
         );
         assert_eq!(center_inset, [0, 0, 0, 0]);
@@ -1670,7 +1607,7 @@ mod tests {
         };
         let surf = (ThemeTokens::SURFACE.r * 255.0 + 0.5) as i32;
         // Top bevel (dark side): composited pixel must be strictly darker than SURFACE.
-        let top = inset_pixel(100.5, 31.5, geom, 3.0, false, false, None);
+        let top = inset_pixel(100.5, 31.5, geom, 3.0, false, None);
         assert!(
             top[3] > 0 && top[3] < 255,
             "non-active bevel uses alpha shading"
@@ -1680,7 +1617,7 @@ mod tests {
         assert!(comp_top < surf);
 
         // Bottom bevel (light side): composited pixel must be strictly lighter than SURFACE.
-        let bot = inset_pixel(100.5, 68.5, geom, 3.0, false, false, None);
+        let bot = inset_pixel(100.5, 68.5, geom, 3.0, false, None);
         assert!(bot[3] > 0 && bot[3] < 255);
         assert_eq!([bot[0], bot[1], bot[2]], [255, 255, 255]);
         let comp_bot = (255 * bot[3] as i32 + surf * (255 - bot[3] as i32) + 127) / 255;
@@ -1694,7 +1631,6 @@ mod tests {
             kind: NeuKind::RaisedStrong,
             radius_tenths: 220,
             depth_tenths: 0,
-            active: false,
             selected: false,
             border_rgba: None,
             fixed_h: 0,
@@ -1720,7 +1656,6 @@ mod tests {
             kind: NeuKind::InsetSdf,
             radius_tenths: 100,
             depth_tenths: 30,
-            active: false,
             selected: false,
             border_rgba: None,
             fixed_h: 38,

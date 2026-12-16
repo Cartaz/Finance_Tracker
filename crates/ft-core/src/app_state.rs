@@ -64,31 +64,8 @@ impl AppStateService {
 
     pub fn snapshot(db: &Database, book: &Book) -> Result<AppSnapshot> {
         let accounts = AccountService::list_accounts(db, book.id, true)?;
+        let balances = AccountService::native_balances(db, book.id, None)?;
         let conn = db.connection()?;
-
-        // Sum entries only for ASSET/LIABILITY balance accounts (skips INCOME/EXPENSE/EQUITY rows).
-        let mut bal_stmt = conn
-            .prepare(
-                "SELECT a.id, COALESCE((
-                     SELECT SUM(e.quantity_minor)
-                     FROM entries e
-                     WHERE e.book_id = a.book_id AND e.account_id = a.id
-                 ), 0)
-                 FROM accounts a
-                 WHERE a.book_id = ?1 AND a.type IN ('ASSET', 'LIABILITY')",
-            )
-            .map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
-        let mut balances: HashMap<i64, i64> = HashMap::new();
-        let brows = bal_stmt
-            .query_map([book.id], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
-            })
-            .map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
-        for r in brows {
-            let (aid, bal) = r.map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
-            balances.insert(aid, bal);
-        }
-        drop(bal_stmt);
 
         let mut account_views = Vec::new();
         for acc in &accounts {

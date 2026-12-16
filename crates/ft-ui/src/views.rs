@@ -14,12 +14,69 @@ use crate::state::{
     tx_amount_text, tx_flow_text,
 };
 use crate::widgets::{
-    CARD_PAD, DANGER, FONT_BOLD, FONT_EXTRA_BOLD, GAP, WindowedListConfig, accent_note, action_btn,
-    bounded_list, card, check_field, choice_field, data_row, input_field, metric_card, note,
-    section_tabs, windowed_list, windowed_list_with_config,
+    CARD_PAD, DANGER, DEFAULT_WINDOW_STEP, FONT_BOLD, FONT_EXTRA_BOLD, GAP, WindowedListConfig,
+    accent_note, action_btn, bounded_list, card, check_field, choice_field, data_row, empty_box,
+    input_field, metric_card, note, section_tabs, windowed_list,
 };
 
+/// Static presentation geometry of each viewport-windowed list.
+struct ListSpec {
+    max_height: f32,
+    empty_text: &'static str,
+    /// Calibrated average rendered row height (px) used for spacer sizing.
+    est_row_height: f32,
+    window_step: usize,
+}
+
+impl ListKey {
+    fn spec(self) -> ListSpec {
+        let (max_height, empty_text, est_row_height, window_step) = match self {
+            ListKey::Transactions => (700.0, "Nessuna transazione.", 92.0, DEFAULT_WINDOW_STEP),
+            // Heavy rows (2 pick_lists each): 3-row chunks keep ~10-13 live rows (~1.7-2.2x
+            // viewport) instead of 16, cutting pick_list layout cost and cosmic-text buffer RAM.
+            ListKey::ImportRows => (560.0, "Nessuna riga.", 96.0, 3),
+            ListKey::LoanPlan => (260.0, "Nessuna rata residua.", 54.0, DEFAULT_WINDOW_STEP),
+            ListKey::LoanPayments => (220.0, "Nessuna rata registrata.", 54.0, DEFAULT_WINDOW_STEP),
+            ListKey::ForecastOccurrences => (
+                420.0,
+                "Nessuna occorrenza prevista.",
+                54.0,
+                DEFAULT_WINDOW_STEP,
+            ),
+        };
+        ListSpec {
+            max_height,
+            empty_text,
+            est_row_height,
+            window_step,
+        }
+    }
+}
+
 impl FinanceApp {
+    /// Viewport-windowed list bound to the app-owned scroll offset and geometry of `key`.
+    fn list_view<'a>(
+        &self,
+        key: ListKey,
+        total_count: usize,
+        render_item: impl FnMut(usize) -> Element<'a, Message>,
+    ) -> Element<'a, Message> {
+        let spec = key.spec();
+        windowed_list(
+            WindowedListConfig {
+                scroll_id: key.scroll_id(),
+                max_height: spec.max_height,
+                empty_text: spec.empty_text,
+                total_count,
+                scroll_y: self.list_scroll.offset(key),
+                est_row_height: spec.est_row_height,
+                window_step: spec.window_step,
+            },
+            move |y| Message::ListScrolled(key, y),
+            render_item,
+        )
+    }
+
     pub fn view(&self) -> Element<'_, Message> {
         let base: Element<'_, Message> = if let Some(ref err) = self.boot_error {
             self.view_boot_error(err)
@@ -682,17 +739,11 @@ impl FinanceApp {
 
         let tx_list = if let Some(s) = self.snapshot.as_ref() {
             let txs = &s.transactions;
-            windowed_list(
-                700.0,
-                "Nessuna transazione.",
-                txs.len(),
-                self.list_scroll_y[ListKey::Transactions as usize],
-                92.0,
-                |y| Message::ListScrolled(ListKey::Transactions, y),
-                |idx| self.view_tx_row(&txs[idx], true),
-            )
+            self.list_view(ListKey::Transactions, txs.len(), |idx| {
+                self.view_tx_row(&txs[idx], true)
+            })
         } else {
-            bounded_list(700.0, "Nessuna transazione.", Vec::new())
+            empty_box(ListKey::Transactions.spec().empty_text)
         };
 
         let right = card(
@@ -1239,45 +1290,37 @@ impl FinanceApp {
 
         let occ_list = if let Some(r) = self.fc_report.as_ref() {
             let occs = &r.occurrences;
-            windowed_list(
-                420.0,
-                "Nessuna occorrenza prevista.",
-                occs.len(),
-                self.list_scroll_y[ListKey::ForecastOccurrences as usize],
-                54.0,
-                |y| Message::ListScrolled(ListKey::ForecastOccurrences, y),
-                |idx| {
-                    let o = &occs[idx];
-                    let val = if o.direction == "TRANSFER" {
+            self.list_view(ListKey::ForecastOccurrences, occs.len(), |idx| {
+                let o = &occs[idx];
+                let val = if o.direction == "TRANSFER" {
+                    self.fmt_money(Some(o.amount_minor), &o.currency)
+                } else {
+                    self.fmt_money(o.base_amount_minor, ccy)
+                };
+                let sub = if o.currency != ccy {
+                    format!(
+                        "{} · origine {}",
+                        o.kind,
                         self.fmt_money(Some(o.amount_minor), &o.currency)
-                    } else {
-                        self.fmt_money(o.base_amount_minor, ccy)
-                    };
-                    let sub = if o.currency != ccy {
-                        format!(
-                            "{} · origine {}",
-                            o.kind,
-                            self.fmt_money(Some(o.amount_minor), &o.currency)
-                        )
-                    } else {
-                        o.kind.clone()
-                    };
-                    data_row(
-                        if o.description.is_empty() {
-                            &o.kind
-                        } else {
-                            &o.description
-                        },
-                        sub,
-                        format!("{} · {}", o.due_date, o.direction),
-                        val,
-                        ThemeTokens::TEXT,
-                        Vec::new(),
                     )
-                },
-            )
+                } else {
+                    o.kind.clone()
+                };
+                data_row(
+                    if o.description.is_empty() {
+                        &o.kind
+                    } else {
+                        &o.description
+                    },
+                    sub,
+                    format!("{} · {}", o.due_date, o.direction),
+                    val,
+                    ThemeTokens::TEXT,
+                    Vec::new(),
+                )
+            })
         } else {
-            bounded_list(420.0, "Nessuna occorrenza prevista.", Vec::new())
+            empty_box(ListKey::ForecastOccurrences.spec().empty_text)
         };
 
         col = col.push(
@@ -1545,32 +1588,24 @@ impl FinanceApp {
                 .unwrap_or(&sel.currency);
             let plan_list = if let Some(p) = self.loan_plan.as_ref() {
                 let rows = &p.rows;
-                windowed_list(
-                    260.0,
-                    "Nessuna rata residua.",
-                    rows.len(),
-                    self.list_scroll_y[ListKey::LoanPlan as usize],
-                    54.0,
-                    |y| Message::ListScrolled(ListKey::LoanPlan, y),
-                    |idx| {
-                        let r = &rows[idx];
-                        data_row(
-                            format!("#{} · {}", r.installment_number, r.due_date),
-                            format!(
-                                "Capitale {} · Interessi {} · {}",
-                                self.fmt_money(Some(r.principal_minor), plan_ccy),
-                                self.fmt_money(Some(r.interest_minor), plan_ccy),
-                                self.fmt_bps(Some(r.annual_rate_bps))
-                            ),
-                            "",
-                            self.fmt_money(Some(r.payment_minor), plan_ccy),
-                            ThemeTokens::TEXT,
-                            Vec::new(),
-                        )
-                    },
-                )
+                self.list_view(ListKey::LoanPlan, rows.len(), |idx| {
+                    let r = &rows[idx];
+                    data_row(
+                        format!("#{} · {}", r.installment_number, r.due_date),
+                        format!(
+                            "Capitale {} · Interessi {} · {}",
+                            self.fmt_money(Some(r.principal_minor), plan_ccy),
+                            self.fmt_money(Some(r.interest_minor), plan_ccy),
+                            self.fmt_bps(Some(r.annual_rate_bps))
+                        ),
+                        "",
+                        self.fmt_money(Some(r.payment_minor), plan_ccy),
+                        ThemeTokens::TEXT,
+                        Vec::new(),
+                    )
+                })
             } else {
-                bounded_list(260.0, "Nessuna rata residua.", Vec::new())
+                empty_box(ListKey::LoanPlan.spec().empty_text)
             };
 
             let rev_rows: Vec<Element<'_, Message>> = self
@@ -1588,31 +1623,23 @@ impl FinanceApp {
                 })
                 .collect();
 
-            let pay_list = windowed_list(
-                220.0,
-                "Nessuna rata registrata.",
-                self.loan_payments.len(),
-                self.list_scroll_y[ListKey::LoanPayments as usize],
-                54.0,
-                |y| Message::ListScrolled(ListKey::LoanPayments, y),
-                |idx| {
-                    let pm = &self.loan_payments[idx];
-                    data_row(
-                        format!("#{} · {}", pm.installment_number, pm.due_date),
-                        format!(
-                            "{} · capitale {} · interessi {} · {}",
-                            pm.payment_kind,
-                            self.fmt_money(Some(pm.principal_minor), plan_ccy),
-                            self.fmt_money(Some(pm.interest_minor), plan_ccy),
-                            self.fmt_bps(Some(pm.annual_rate_bps))
-                        ),
-                        "",
-                        self.fmt_money(Some(pm.payment_minor), plan_ccy),
-                        ThemeTokens::TEXT,
-                        Vec::new(),
-                    )
-                },
-            );
+            let pay_list = self.list_view(ListKey::LoanPayments, self.loan_payments.len(), |idx| {
+                let pm = &self.loan_payments[idx];
+                data_row(
+                    format!("#{} · {}", pm.installment_number, pm.due_date),
+                    format!(
+                        "{} · capitale {} · interessi {} · {}",
+                        pm.payment_kind,
+                        self.fmt_money(Some(pm.principal_minor), plan_ccy),
+                        self.fmt_money(Some(pm.interest_minor), plan_ccy),
+                        self.fmt_bps(Some(pm.annual_rate_bps))
+                    ),
+                    "",
+                    self.fmt_money(Some(pm.payment_minor), plan_ccy),
+                    ThemeTokens::TEXT,
+                    Vec::new(),
+                )
+            });
 
             dcol = dcol
                 .push(
@@ -1978,121 +2005,107 @@ impl FinanceApp {
         let mut rows_body = Column::new().spacing(10).width(Length::Fill);
         if let Some(bid) = self.import_batch_id {
             const EMPTY_OPTS: &[crate::widgets::ChoiceOption] = &[];
-            let rows_list = windowed_list_with_config(
-                WindowedListConfig {
-                    max_height: 560.0,
-                    empty_text: "Nessuna riga.",
-                    total_count: self.import_rows.len(),
-                    scroll_y: self.list_scroll_y[ListKey::ImportRows as usize],
-                    est_row_height: 96.0,
-                    // Heavy rows (2 pick_lists each): 3-row chunks keep ~10-13 live rows (~1.7-2.2x viewport)
-                    // instead of 16, cutting pick_list layout cost and cosmic-text buffer RAM.
-                    window_step: 3,
-                },
-                |y| Message::ListScrolled(ListKey::ImportRows, y),
-                |idx| {
-                    let r = &self.import_rows[idx];
-                    let resolved =
-                        matches!(r.review_state.as_str(), "MATCHED" | "POSTED" | "IGNORED");
-                    let blocked = matches!(
-                        r.review_state.as_str(),
-                        "OUTSIDE_TRACKING" | "TRACKING_AMBIGUOUS" | "AMBIGUOUS"
-                    );
-                    let k_opts = self
-                        .opt_import_row_kinds
-                        .get(&r.id)
-                        .map(|opts| opts.as_ref())
-                        .unwrap_or(EMPTY_OPTS);
-                    let c_opts = self
-                        .opt_import_row_counters
-                        .get(&r.id)
-                        .map(|opts| opts.as_ref())
-                        .unwrap_or(EMPTY_OPTS);
-                    let can_post = !resolved && !blocked && !k_opts.is_empty();
-                    let rid = r.id;
+            let rows_list = self.list_view(ListKey::ImportRows, self.import_rows.len(), |idx| {
+                let r = &self.import_rows[idx];
+                let resolved = matches!(r.review_state.as_str(), "MATCHED" | "POSTED" | "IGNORED");
+                let blocked = matches!(
+                    r.review_state.as_str(),
+                    "OUTSIDE_TRACKING" | "TRACKING_AMBIGUOUS" | "AMBIGUOUS"
+                );
+                let k_opts = self
+                    .opt_import_row_kinds
+                    .get(&r.id)
+                    .map(|opts| opts.as_ref())
+                    .unwrap_or(EMPTY_OPTS);
+                let c_opts = self
+                    .opt_import_row_counters
+                    .get(&r.id)
+                    .map(|opts| opts.as_ref())
+                    .unwrap_or(EMPTY_OPTS);
+                let can_post = !resolved && !blocked && !k_opts.is_empty();
+                let rid = r.id;
 
-                    let mut acts: Vec<Element<'_, Message>> = Vec::new();
-                    if !resolved {
-                        for c in &r.candidates {
-                            let label = if !c.payee_name.is_empty() {
-                                c.payee_name.as_str()
-                            } else if !c.description.is_empty() {
-                                c.description.as_str()
-                            } else {
-                                c.kind.as_str()
-                            };
-                            acts.push(action_btn(
-                                format!("Collega #{} · {}", c.id, label),
-                                Some(Message::ImportRowLink(rid, c.id)),
-                                false,
-                                false,
-                                true,
-                                false,
-                                false,
-                            ));
-                        }
-                    }
-                    if can_post {
-                        let sel_k = self
-                            .import_row_kind
-                            .get(&rid)
-                            .map(String::as_str)
-                            .unwrap_or("");
-                        let sel_c = self
-                            .import_row_counter
-                            .get(&rid)
-                            .map(String::as_str)
-                            .unwrap_or("");
-                        acts.push(
-                            container(choice_field("", k_opts, sel_k, move |k| {
-                                Message::ImportRowKindSelected(rid, k)
-                            }))
-                            .width(Length::Fixed(140.0))
-                            .into(),
-                        );
-                        acts.push(
-                            container(choice_field("", c_opts, sel_c, move |c| {
-                                Message::ImportRowCounterSelected(rid, c)
-                            }))
-                            .width(Length::Fixed(210.0))
-                            .into(),
-                        );
-                        acts.push(action_btn(
-                            "Registra nel ledger",
-                            (!sel_c.is_empty()).then_some(Message::ImportRowPost(rid)),
-                            true,
-                            false,
-                            true,
-                            false,
-                            false,
-                        ));
-                    }
-                    if !resolved {
-                        acts.push(action_btn(
-                            "Ignora",
-                            Some(Message::ImportRowIgnore(rid)),
-                            false,
-                            false,
-                            true,
-                            false,
-                            false,
-                        ));
-                    }
-
-                    data_row(
-                        if r.description.is_empty() {
-                            "—"
+                let mut acts: Vec<Element<'_, Message>> = Vec::new();
+                if !resolved {
+                    for c in &r.candidates {
+                        let label = if !c.payee_name.is_empty() {
+                            c.payee_name.as_str()
+                        } else if !c.description.is_empty() {
+                            c.description.as_str()
                         } else {
-                            &r.description
-                        },
-                        format!("#{} · {}", r.row_number, r.transaction_date),
-                        &r.review_state,
-                        self.fmt_money(Some(r.amount_minor), &r.currency_code),
-                        ThemeTokens::TEXT,
-                        acts,
-                    )
-                },
-            );
+                            c.kind.as_str()
+                        };
+                        acts.push(action_btn(
+                            format!("Collega #{} · {}", c.id, label),
+                            Some(Message::ImportRowLink(rid, c.id)),
+                            false,
+                            false,
+                            true,
+                            false,
+                            false,
+                        ));
+                    }
+                }
+                if can_post {
+                    let sel_k = self
+                        .import_row_kind
+                        .get(&rid)
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    let sel_c = self
+                        .import_row_counter
+                        .get(&rid)
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    acts.push(
+                        container(choice_field("", k_opts, sel_k, move |k| {
+                            Message::ImportRowKindSelected(rid, k)
+                        }))
+                        .width(Length::Fixed(140.0))
+                        .into(),
+                    );
+                    acts.push(
+                        container(choice_field("", c_opts, sel_c, move |c| {
+                            Message::ImportRowCounterSelected(rid, c)
+                        }))
+                        .width(Length::Fixed(210.0))
+                        .into(),
+                    );
+                    acts.push(action_btn(
+                        "Registra nel ledger",
+                        (!sel_c.is_empty()).then_some(Message::ImportRowPost(rid)),
+                        true,
+                        false,
+                        true,
+                        false,
+                        false,
+                    ));
+                }
+                if !resolved {
+                    acts.push(action_btn(
+                        "Ignora",
+                        Some(Message::ImportRowIgnore(rid)),
+                        false,
+                        false,
+                        true,
+                        false,
+                        false,
+                    ));
+                }
+
+                data_row(
+                    if r.description.is_empty() {
+                        "—"
+                    } else {
+                        &r.description
+                    },
+                    format!("#{} · {}", r.row_number, r.transaction_date),
+                    &r.review_state,
+                    self.fmt_money(Some(r.amount_minor), &r.currency_code),
+                    ThemeTokens::TEXT,
+                    acts,
+                )
+            });
 
             rows_body = rows_body.push(rows_list);
             rows_body = rows_body.push(

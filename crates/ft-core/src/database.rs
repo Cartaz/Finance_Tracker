@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ft_domain::{CurrencySpec, FinanceError, Result};
 use rusqlite::{Connection, OptionalExtension};
@@ -12,9 +13,23 @@ use crate::SCHEMA_VERSION;
 use crate::currency::CurrencyRegistry;
 use crate::migrations::apply_migrations;
 
+/// Process-wide source of unique connection identities for [`FreshnessToken`].
+static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Canonical read-model freshness token. Two equal tokens guarantee that no write committed
+/// in between, on this connection (`local_changes`), on any other connection (`data_version`),
+/// and that the connection itself was not reopened or swapped (`connection_id`, unique per open).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FreshnessToken {
+    connection_id: u64,
+    local_changes: u64,
+    data_version: i64,
+}
+
 pub struct Database {
     path: PathBuf,
     conn: Option<Connection>,
+    connection_id: u64,
     currency_cache: RefCell<HashMap<String, CurrencySpec>>,
 }
 
@@ -23,6 +38,7 @@ impl Database {
         Self {
             path: path.into(),
             conn: None,
+            connection_id: 0,
             currency_cache: RefCell::new(HashMap::new()),
         }
     }
@@ -60,6 +76,7 @@ impl Database {
                 )));
             }
             self.conn = Some(conn);
+            self.connection_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
         }
         self.connection()
     }
@@ -128,14 +145,18 @@ impl Database {
         Ok(spec)
     }
 
-    /// Monotonic revision token `(local_total_changes, external_data_version)` that advances
-    /// whenever any write commits on this connection OR on another/worker connection.
-    pub fn freshness_token(&self) -> Result<(u64, i64)> {
+    /// Current [`FreshnessToken`]; it changes whenever any write commits on this connection or on
+    /// another (worker/external) connection, and whenever the connection is reopened.
+    pub fn freshness_token(&self) -> Result<FreshnessToken> {
         let conn = self.connection()?;
-        let ext_ver: i64 = conn
+        let data_version: i64 = conn
             .pragma_query_value(None, "data_version", |r| r.get(0))
             .map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
-        Ok((conn.total_changes(), ext_ver))
+        Ok(FreshnessToken {
+            connection_id: self.connection_id,
+            local_changes: conn.total_changes(),
+            data_version,
+        })
     }
 
     pub fn integrity_check(&self) -> Result<()> {

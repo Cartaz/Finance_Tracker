@@ -619,10 +619,10 @@ impl AppController {
         Ok((posted, self.snapshot()?))
     }
 
-    pub fn db_freshness_token(&self) -> Result<(i64, u64, i64)> {
+    /// Active book id + canonical database [`crate::database::FreshnessToken`].
+    pub fn db_freshness_token(&self) -> Result<(i64, crate::database::FreshnessToken)> {
         let book = self.require_book()?;
-        let (local_changes, ext_ver) = self.database.freshness_token()?;
-        Ok((book.id, local_changes, ext_ver))
+        Ok((book.id, self.database.freshness_token()?))
     }
 
     pub fn list_import_batches(&self) -> Result<Vec<ImportBatch>> {

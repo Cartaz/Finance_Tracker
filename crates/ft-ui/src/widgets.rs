@@ -438,9 +438,15 @@ pub fn bounded_list<'a, Message: 'a>(
         .into_element_bounded(max_height)
 }
 
-/// Geometry and chunking configuration for [`windowed_list_with_config`].
-#[derive(Debug, Clone, Copy)]
+/// Default chunk quantization step (rows) for [`windowed_list`].
+pub const DEFAULT_WINDOW_STEP: usize = 8;
+
+/// Geometry, identity and chunking configuration for [`windowed_list`].
+#[derive(Debug, Clone)]
 pub struct WindowedListConfig<'a> {
+    /// Stable `scrollable` id; lets the app snap iced's own scroll state whenever it resets
+    /// `scroll_y`, so the rendered window and the real viewport never diverge.
+    pub scroll_id: iced::widget::Id,
     pub max_height: f32,
     pub empty_text: &'a str,
     pub total_count: usize,
@@ -451,32 +457,10 @@ pub struct WindowedListConfig<'a> {
 
 /// Viewport-windowed bounded scrollable list for long tables (e.g. 100-row transactions,
 /// 100-row reconciliation batches, 200+ loan installments, forecast occurrences).
-/// Renders only visible rows plus an overscan buffer while preserving exact total scroll height.
+/// Renders only visible rows plus an overscan buffer while preserving the estimated total
+/// scroll height (`total_count * est_row_height`). Lists up to `VIRTUALIZE_THRESHOLD` rows
+/// render every row; rows taller than the estimate only shift the scrollbar thumb slightly.
 pub fn windowed_list<'a, Message: 'a>(
-    max_height: f32,
-    empty_text: &'a str,
-    total_count: usize,
-    scroll_y: f32,
-    est_row_height: f32,
-    on_scroll: impl Fn(f32) -> Message + 'a,
-    render_item: impl FnMut(usize) -> Element<'a, Message>,
-) -> Element<'a, Message> {
-    windowed_list_with_config(
-        WindowedListConfig {
-            max_height,
-            empty_text,
-            total_count,
-            scroll_y,
-            est_row_height,
-            window_step: 8,
-        },
-        on_scroll,
-        render_item,
-    )
-}
-
-/// Viewport-windowed bounded scrollable list with caller-tuned chunk quantization step.
-pub fn windowed_list_with_config<'a, Message: 'a>(
     cfg: WindowedListConfig<'a>,
     on_scroll: impl Fn(f32) -> Message + 'a,
     mut render_item: impl FnMut(usize) -> Element<'a, Message>,
@@ -485,20 +469,22 @@ pub fn windowed_list_with_config<'a, Message: 'a>(
         return empty_box(cfg.empty_text);
     }
     const VIRTUALIZE_THRESHOLD: usize = 24;
-    if cfg.total_count <= VIRTUALIZE_THRESHOLD {
-        let items: Vec<Element<'a, Message>> = (0..cfg.total_count).map(&mut render_item).collect();
-        return bounded_list(cfg.max_height, cfg.empty_text, items);
-    }
 
-    let step = cfg.window_step.max(1);
     let row_h = cfg.est_row_height.max(24.0);
-    let visible_count = (cfg.max_height / row_h).ceil() as usize + 1;
-    let first_visible = (cfg.scroll_y.max(0.0) / row_h).floor() as usize;
-    // Quantize the rendered slice to `step`-row chunks so normal scrolling keeps
-    // stable child indices in iced's widget Tree without re-shaping text every tick.
-    let anchor = (first_visible / step) * step;
-    let start = anchor.saturating_sub(step).min(cfg.total_count);
-    let end = (anchor + visible_count + step).min(cfg.total_count);
+    let (start, end) = if cfg.total_count <= VIRTUALIZE_THRESHOLD {
+        (0, cfg.total_count)
+    } else {
+        let step = cfg.window_step.max(1);
+        let visible_count = (cfg.max_height / row_h).ceil() as usize + 1;
+        let first_visible = (cfg.scroll_y.max(0.0) / row_h).floor() as usize;
+        // Quantize the rendered slice to `step`-row chunks so normal scrolling keeps
+        // stable child indices in iced's widget Tree without re-shaping text every tick.
+        let anchor = (first_visible / step) * step;
+        (
+            anchor.saturating_sub(step).min(cfg.total_count),
+            (anchor + visible_count + step).min(cfg.total_count),
+        )
+    };
 
     let mut children: Vec<Element<'a, Message>> = Vec::with_capacity(end - start + 2);
     if start > 0 {
@@ -523,6 +509,7 @@ pub fn windowed_list_with_config<'a, Message: 'a>(
 
     let col = Column::with_children(children).width(Length::Fill);
     scrollable(col)
+        .id(cfg.scroll_id)
         .height(Length::Shrink)
         .on_scroll(move |vp| on_scroll(vp.absolute_offset().y))
         .style(styles::neu_scrollbar)

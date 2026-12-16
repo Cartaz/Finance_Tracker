@@ -8,9 +8,7 @@ use std::time::Duration;
 use chrono::{Datelike, Local, NaiveDate};
 use ft_core::AppPaths;
 use ft_core::app_state::{AccountView, AppSnapshot, TransactionView};
-use ft_core::backup::{
-    BackupController, BackupInfo, BackupService, MANAGED_BACKUP_RETENTION, RestorePlan,
-};
+use ft_core::backup::{BackupController, BackupInfo, BackupService, RestorePlan};
 use ft_core::budget::BudgetPeriodStatus;
 use ft_core::controller::{AppController, InitialState, ScheduledView};
 use ft_core::database::Database;
@@ -40,6 +38,71 @@ pub enum ListKey {
     LoanPlan = 2,
     LoanPayments = 3,
     ForecastOccurrences = 4,
+}
+
+impl ListKey {
+    const ALL: [ListKey; 5] = [
+        ListKey::Transactions,
+        ListKey::ImportRows,
+        ListKey::LoanPlan,
+        ListKey::LoanPayments,
+        ListKey::ForecastOccurrences,
+    ];
+
+    /// Stable `scrollable` id of the list, used to keep iced's scroll state in lockstep.
+    pub fn scroll_id(self) -> iced::widget::Id {
+        iced::widget::Id::from(match self {
+            ListKey::Transactions => "ft-list-transactions",
+            ListKey::ImportRows => "ft-list-import-rows",
+            ListKey::LoanPlan => "ft-list-loan-plan",
+            ListKey::LoanPayments => "ft-list-loan-payments",
+            ListKey::ForecastOccurrences => "ft-list-forecast-occurrences",
+        })
+    }
+}
+
+/// App-owned scroll offsets of the viewport-windowed lists, mirroring iced's own `scrollable`
+/// offsets (reported through `Message::ListScrolled`). The app never moves a list on its own:
+/// it queues a `snap_to` operation on the list's stable id, and the offset follows iced's
+/// notification once the snap lands, so the rendered row window always matches the viewport.
+#[derive(Debug, Default)]
+pub struct ListScroll {
+    offsets: [f32; ListKey::ALL.len()],
+    pending_snap: [bool; ListKey::ALL.len()],
+}
+
+impl ListScroll {
+    pub fn offset(&self, key: ListKey) -> f32 {
+        self.offsets[key as usize]
+    }
+
+    fn scrolled(&mut self, key: ListKey, y: f32) {
+        self.offsets[key as usize] = y.max(0.0);
+    }
+
+    /// The list now shows different data in the same widget slot: scroll it back to the top.
+    fn snap_to_top(&mut self, key: ListKey) {
+        self.pending_snap[key as usize] = true;
+    }
+
+    /// Page change: the new page's lists start from fresh `scrollable` state at offset 0.
+    fn reset_all(&mut self) {
+        self.offsets = [0.0; ListKey::ALL.len()];
+        self.pending_snap = [true; ListKey::ALL.len()];
+    }
+
+    fn take_snap_tasks(&mut self) -> Option<Task<Message>> {
+        let mut tasks = Vec::new();
+        for key in ListKey::ALL {
+            if std::mem::take(&mut self.pending_snap[key as usize]) {
+                tasks.push(iced::widget::operation::snap_to(
+                    key.scroll_id(),
+                    iced::widget::operation::RelativeOffset::START,
+                ));
+            }
+        }
+        (!tasks.is_empty()).then(|| Task::batch(tasks))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,9 +215,16 @@ pub fn run_csv_import_worker(
     outcome
 }
 
+/// Creates a managed backup and reloads the canonical `BackupService` listing on the worker,
+/// so retention/pruning rules stay owned by `ft-core` and the UI thread does no filesystem I/O.
+pub fn run_managed_backup_worker(bc: &BackupController) -> Result<Vec<BackupInfo>, String> {
+    bc.create_backup().map_err(|e| e.to_string())?;
+    bc.list_backups().map_err(|e| e.to_string())
+}
+
 #[derive(Debug, Clone)]
 pub enum BgOutcome {
-    BackupCreated(Result<BackupInfo, String>),
+    BackupCreated(Result<Vec<BackupInfo>, String>),
     BackupExported(Option<Result<BackupInfo, String>>),
     RestorePrepared(Option<Result<RestorePlan, String>>),
     CsvImported(Option<Result<CsvImportBundle, String>>),
@@ -318,7 +388,7 @@ pub enum Message {
     FxSubmit,
 }
 
-type DbFreshToken = (i64, u64, i64);
+type DbFreshToken = (i64, ft_core::database::FreshnessToken);
 
 /// Tracks canonical SQLite freshness tokens (`AppController::db_freshness_token`) + active query
 /// filters for read-only page views so unchanged page switches avoid redundant SQLite scans while
@@ -353,7 +423,7 @@ pub struct FinanceApp {
     pub maintenance: bool,
     pub page: Page,
     pub redraw_epoch: u32,
-    pub list_scroll_y: [f32; 5],
+    pub list_scroll: ListScroll,
     pub toast: Option<(String, bool, u64)>,
     toast_seq: u64,
     pub modal: Option<ModalState>,
@@ -545,7 +615,7 @@ impl FinanceApp {
             maintenance: false,
             page: Page::Dashboard,
             redraw_epoch: 0,
-            list_scroll_y: [0.0; 5],
+            list_scroll: ListScroll::default(),
             toast: None,
             toast_seq: 0,
             modal: None,
@@ -1287,8 +1357,8 @@ impl FinanceApp {
         };
         let changed = self.selected_loan_id != Some(loan_id) || self.loan_var_eff_date.is_empty();
         if self.selected_loan_id != Some(loan_id) {
-            self.list_scroll_y[ListKey::LoanPlan as usize] = 0.0;
-            self.list_scroll_y[ListKey::LoanPayments as usize] = 0.0;
+            self.list_scroll.snap_to_top(ListKey::LoanPlan);
+            self.list_scroll.snap_to_top(ListKey::LoanPayments);
         }
         self.selected_loan_id = Some(loan_id);
         self.loan_plan = Some(ctrl.loan_plan(loan_id)?);
@@ -1378,7 +1448,7 @@ impl FinanceApp {
         let batch_changed = self.import_batch_id != Some(batch_id);
         let page_changed = self.import_page_index != page_idx;
         if batch_changed || page_changed {
-            self.list_scroll_y[ListKey::ImportRows as usize] = 0.0;
+            self.list_scroll.snap_to_top(ListKey::ImportRows);
         }
         self.import_batch_id = Some(batch_id);
         self.import_page_index = page_idx;
@@ -1472,6 +1542,14 @@ impl FinanceApp {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.handle_message(message);
+        match self.list_scroll.take_snap_tasks() {
+            Some(snaps) => Task::batch([task, snaps]),
+            None => task,
+        }
+    }
+
+    fn handle_message(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::RetryBoot => {
                 self.boot();
@@ -1479,7 +1557,7 @@ impl FinanceApp {
             }
             Message::SelectPage(p) => {
                 if self.page != p {
-                    self.list_scroll_y = [0.0; 5];
+                    self.list_scroll.reset_all();
                 }
                 self.page = p;
                 if let Err(err) = self.reload_active_page(false) {
@@ -1488,7 +1566,7 @@ impl FinanceApp {
                 Task::none()
             }
             Message::ListScrolled(key, y) => {
-                self.list_scroll_y[key as usize] = y.max(0.0);
+                self.list_scroll.scrolled(key, y);
                 Task::none()
             }
             Message::RefreshAll => {
@@ -2678,11 +2756,9 @@ impl FinanceApp {
         let toast = self.show_toast("Creazione backup avviata", false);
         let task = Task::perform(
             async move {
-                let res = tokio::task::spawn_blocking(move || {
-                    bc.create_backup().map_err(|e| e.to_string())
-                })
-                .await
-                .unwrap_or_else(|e| Err(format!("worker error: {e}")));
+                let res = tokio::task::spawn_blocking(move || run_managed_backup_worker(&bc))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("worker error: {e}")));
                 BgOutcome::BackupCreated(res)
             },
             Message::BgDone,
@@ -2829,15 +2905,8 @@ impl FinanceApp {
         self.busy = false;
         self.maintenance = false;
         match outcome {
-            BgOutcome::BackupCreated(Ok(info)) => {
-                if let Some(existing) = self.backups.iter_mut().find(|b| b.name == info.name) {
-                    *existing = info;
-                } else {
-                    self.backups.push(info);
-                }
-                self.backups
-                    .sort_by(|a, b| b.modified_utc.cmp(&a.modified_utc));
-                self.backups.truncate(MANAGED_BACKUP_RETENTION);
+            BgOutcome::BackupCreated(Ok(backups)) => {
+                self.backups = backups;
                 self.show_toast("Backup locale creato", false)
             }
             BgOutcome::BackupCreated(Err(e)) => self.show_toast(e, true),
@@ -3040,4 +3109,27 @@ fn posix_signal_stream() -> impl iced::futures::Stream<Item = Message> {
             std::future::pending::<()>().await;
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_scroll_mirrors_iced_and_snaps_only_after_resets() {
+        let mut s = ListScroll::default();
+        s.scrolled(ListKey::ImportRows, 500.0);
+        assert!(s.take_snap_tasks().is_none(), "user scrolling never snaps");
+
+        // New data in the same slot: snap queued, offset keeps mirroring iced until it reports.
+        s.snap_to_top(ListKey::ImportRows);
+        assert_eq!(s.offset(ListKey::ImportRows), 500.0);
+        assert!(s.take_snap_tasks().is_some());
+        assert!(s.take_snap_tasks().is_none(), "snaps are flushed once");
+
+        // Page change: fresh scrollables start at 0, so offsets reset immediately.
+        s.reset_all();
+        assert!(ListKey::ALL.iter().all(|k| s.offset(*k) == 0.0));
+        assert!(s.take_snap_tasks().is_some());
+    }
 }

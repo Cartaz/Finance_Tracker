@@ -393,6 +393,147 @@ pub fn data_row_height(has_subtitle: bool, actions_height: Option<f32>) -> f32 {
     height
 }
 
+/// Clips its content to its own horizontal extent only, inheriting the parent's vertical
+/// clip. A `container(..).clip(true)` clips on all sides, so single-line texts whose bottom
+/// edge coincides with the container's would fail tiny-skia's exact containment test and pay a
+/// full-window clip-mask refill each; here only texts that really overflow sideways do.
+struct ClipX<'a, Message> {
+    content: Element<'a, Message>,
+}
+
+impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer> for ClipX<'_, Message> {
+    fn children(&self) -> Vec<iced::advanced::widget::Tree> {
+        vec![iced::advanced::widget::Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut iced::advanced::widget::Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> iced::Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> iced::Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        renderer: &iced::Renderer,
+        limits: &iced::advanced::layout::Limits,
+    ) -> iced::advanced::layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn iced::advanced::widget::Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        event: &iced::Event,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn iced::advanced::Clipboard,
+        shell: &mut iced::advanced::Shell<'_, Message>,
+        viewport: &iced::Rectangle,
+    ) {
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+        renderer: &iced::Renderer,
+    ) -> iced::mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        style: &iced::advanced::renderer::Style,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        let sides = iced::Rectangle {
+            x: bounds.x,
+            width: bounds.width,
+            ..*viewport
+        };
+        if let Some(clip) = sides.intersection(viewport) {
+            self.content.as_widget().draw(
+                &tree.children[0],
+                renderer,
+                theme,
+                style,
+                layout,
+                cursor,
+                &clip,
+            );
+        }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &iced::Rectangle,
+        translation: iced::Vector,
+    ) -> Option<iced::advanced::overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
+impl<'a, Message: 'a> From<ClipX<'a, Message>> for Element<'a, Message> {
+    fn from(clip: ClipX<'a, Message>) -> Self {
+        Element::new(clip)
+    }
+}
+
 /// Single list line matching `DataRow.qml`.
 pub fn data_row<'a, Message: 'a>(
     title: impl Into<String>,
@@ -407,8 +548,8 @@ pub fn data_row<'a, Message: 'a>(
     let det_s = detail.into();
     let val_s = value.into();
 
-    // Single-line texts clipped at the column edge (QML `elide`): a row's height never
-    // depends on text length, which keeps `data_row_height` exact for windowed lists.
+    // Single-line texts clipped at the column's side edges (QML `elide`): a row's height
+    // never depends on text length, which keeps `data_row_height` exact for windowed lists.
     let mut left = Column::new().spacing(DATA_ROW_TEXT_GAP).width(Length::Fill);
     left = left.push(
         text(title_s)
@@ -425,7 +566,9 @@ pub fn data_row<'a, Message: 'a>(
                 .wrapping(Wrapping::None),
         );
     }
-    let left = container(left).width(Length::Fill).clip(true);
+    let left = ClipX {
+        content: left.into(),
+    };
 
     let mut top = Row::new()
         .spacing(14)

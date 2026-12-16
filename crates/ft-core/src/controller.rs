@@ -619,9 +619,19 @@ impl AppController {
         Ok((posted, self.snapshot()?))
     }
 
+    /// Active book id + canonical database [`crate::database::FreshnessToken`].
+    pub fn db_freshness_token(&self) -> Result<(i64, crate::database::FreshnessToken)> {
+        let book = self.require_book()?;
+        Ok((book.id, self.database.freshness_token()?))
+    }
+
     pub fn list_import_batches(&self) -> Result<Vec<ImportBatch>> {
         let book = self.require_book()?;
-        ReconciliationService::list_batches(&self.database, book.id, 50)
+        ReconciliationService::list_batches(
+            &self.database,
+            book.id,
+            crate::reconciliation::DEFAULT_BATCH_LIST_LIMIT,
+        )
     }
 
     pub fn import_batch_rows(

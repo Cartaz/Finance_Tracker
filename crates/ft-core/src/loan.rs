@@ -201,6 +201,9 @@ impl LoanService {
             .map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
         drop(stmt);
 
+        let liability_balances =
+            AccountService::native_balances(db, book_id, Some(AccountType::Liability))?;
+
         let interest_accounts: Vec<LoanInterestAccount> = accounts
             .iter()
             .filter(|a| a.account_type == AccountType::Expense && !a.placeholder && !a.archived)
@@ -222,7 +225,7 @@ impl LoanService {
             let Some(ref ccy) = liab.currency_code else {
                 continue;
             };
-            let native = AccountService::native_balance(db, book_id, liab.id)?;
+            let native = *liability_balances.get(&liab.id).unwrap_or(&0);
             if native > 0 {
                 continue;
             }

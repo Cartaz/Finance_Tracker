@@ -820,3 +820,219 @@ fn test_budget_fail_closed_and_correction_boundary() {
     let rev = LedgerService::create_reversal(&db, book_id, tx_eur.id, "2026-02-15", None).unwrap();
     assert!(LedgerService::create_reversal(&db, book_id, rev.id, "2026-02-16", None).is_err());
 }
+
+#[test]
+fn test_database_freshness_token_tracks_local_and_external_writes() {
+    let (dir, db, book_id) = open_fresh_db();
+    let db_path = dir.path().join("finance.db");
+
+    let t0 = db.freshness_token().unwrap();
+    // Read-only queries keep the token stable.
+    let _ = AccountService::list_accounts(&db, book_id, true).unwrap();
+    assert_eq!(db.freshness_token().unwrap(), t0);
+
+    // Local write advances `total_changes`.
+    FxService::set_rate(&db, book_id, "USD", "2026-01-10", "0.91").unwrap();
+    let t1 = db.freshness_token().unwrap();
+    assert_ne!(t1, t0);
+
+    // Write from an independent connection (like a background worker) advances `data_version`.
+    let mut worker_db = Database::new(&db_path);
+    worker_db.open().unwrap();
+    FxService::set_rate(&worker_db, book_id, "USD", "2026-01-11", "0.92").unwrap();
+    worker_db.close();
+
+    let t2 = db.freshness_token().unwrap();
+    assert_ne!(t2, t1);
+
+    // Reopening (restore/rollback swap) resets `total_changes`, but the token must still differ.
+    let mut db = db;
+    db.close();
+    db.open().unwrap();
+    let t3 = db.freshness_token().unwrap();
+    assert_ne!(t3, t0);
+    assert_ne!(t3, t2);
+}
+
+/// Reference (pre-optimization) suggestion query: the canonical definition the prefiltered
+/// fast path in `PayeeService::suggest_payees` must keep matching.
+fn reference_payee_usage(db: &Database, book_id: i64) -> Vec<(i64, i64, Option<String>)> {
+    let conn = db.connection().unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT p.id, COUNT(t.id),
+                    MAX(t.transaction_date || COALESCE('T' || t.transaction_time, ''))
+             FROM payees p
+             LEFT JOIN transactions t
+               ON t.book_id = p.book_id AND t.payee_id = p.id
+              AND t.kind <> 'REVERSAL'
+              AND NOT EXISTS (
+                  SELECT 1 FROM transactions r
+                  WHERE r.book_id = t.book_id AND r.reverses_transaction_id = t.id
+              )
+             WHERE p.book_id = ?1 AND p.archived = 0
+             GROUP BY p.id",
+        )
+        .unwrap();
+    stmt.query_map([book_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+}
+
+#[test]
+fn test_read_model_fast_paths_match_reference_queries() {
+    let (_dir, db, book_id) = open_fresh_db();
+    let bank = AccountSetupService::create_balance_account(
+        &db,
+        CreateBalanceAccountInput {
+            book_id,
+            account_type: "ASSET",
+            name: "Bank",
+            currency_code: "EUR",
+            tracking_start_date: "2026-01-01",
+            tracking_start_time: None,
+            placeholder: false,
+            opening_balance_minor: Some(5_000_000),
+            opening_balance_direction: Some("POSITIVE"),
+        },
+    )
+    .unwrap();
+    let card = AccountSetupService::create_balance_account(
+        &db,
+        CreateBalanceAccountInput {
+            book_id,
+            account_type: "LIABILITY",
+            name: "Card",
+            currency_code: "EUR",
+            tracking_start_date: "2026-01-01",
+            tracking_start_time: None,
+            placeholder: false,
+            opening_balance_minor: Some(20_000),
+            opening_balance_direction: Some("NEGATIVE"),
+        },
+    )
+    .unwrap();
+    let food =
+        CategoryService::create_category(&db, book_id, "EXPENSE", "Food", None, false).unwrap();
+    let coop = PayeeService::create_payee(&db, book_id, "Coop").unwrap();
+    let conad = PayeeService::create_payee(&db, book_id, "Conad").unwrap();
+    let _unused = PayeeService::create_payee(&db, book_id, "Esselunga").unwrap();
+
+    // 140 expenses packed on 5 dates (heavy date ties straddling the 100-row snapshot cutoff),
+    // mixed NULL / non-NULL times, two sources and two payees.
+    let conn = db.connection().unwrap();
+    let mut tx_ids = Vec::new();
+    for i in 0..140_i64 {
+        let date = format!("2026-02-{:02}", 1 + i % 5);
+        let time = (i % 3 != 0).then(|| format!("{:02}:{:02}", i % 24, i % 60));
+        let source = if i % 4 == 0 { card.id } else { bank.id };
+        let tx = LedgerService::create_expense_on(
+            conn,
+            book_id,
+            source,
+            food.id,
+            100 + i,
+            "EUR",
+            &date,
+            time.as_deref(),
+            &format!("Spesa {i}"),
+        )
+        .unwrap();
+        let payee = if i % 2 == 0 { coop.id } else { conad.id };
+        conn.execute(
+            "UPDATE transactions SET payee_id = ?1 WHERE id = ?2",
+            [payee, tx.id],
+        )
+        .unwrap();
+        tx_ids.push(tx.id);
+    }
+    // A reversed transaction must vanish from payee usage on both paths.
+    LedgerService::create_reversal(&db, book_id, tx_ids[0], "2026-02-06", None).unwrap();
+
+    // --- Snapshot: latest-100 cutoff and balance-account balances.
+    let book = BookService::current_book(&db).unwrap().unwrap();
+    let snap = ft_core::app_state::AppStateService::snapshot(&db, &book).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT id FROM transactions WHERE book_id = ?1
+             ORDER BY transaction_date DESC, COALESCE(transaction_time, '') DESC, id DESC
+             LIMIT 100",
+        )
+        .unwrap();
+    let expected_ids: Vec<i64> = stmt
+        .query_map([book_id], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    drop(stmt);
+    let snap_ids: Vec<i64> = snap.transactions.iter().map(|t| t.id).collect();
+    assert_eq!(snap_ids, expected_ids);
+    for acc in &snap.accounts {
+        if acc.account_type.is_balance() {
+            assert_eq!(
+                acc.balance_minor,
+                Some(AccountService::native_balance(&db, book_id, acc.id).unwrap())
+            );
+        } else {
+            assert_eq!(acc.balance_minor, None);
+        }
+    }
+
+    // --- Balance overview: `MAX(date)` fast path and date-bounded path vs reference join.
+    for as_of in ["2026-12-31", "2026-02-03", "2026-01-15"] {
+        let report = ReportingService::dashboard(&db, book_id, "2026-01-01", as_of, as_of).unwrap();
+        for item in &report.overview.accounts {
+            let expected: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(SUM(e.quantity_minor), 0)
+                     FROM entries e JOIN transactions t ON t.id = e.transaction_id
+                     WHERE e.book_id = ?1 AND e.account_id = ?2 AND t.transaction_date <= ?3",
+                    rusqlite::params![book_id, item.account_id, as_of],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                item.balance_minor, expected,
+                "as_of {as_of} account {}",
+                item.name
+            );
+        }
+    }
+
+    // --- Payee suggestions: prefiltered stats vs reference full join.
+    let reference = reference_payee_usage(&db, book_id);
+    for query in ["", "co", "conad", "esse", "zzz"] {
+        let got = PayeeService::suggest_payees(&db, book_id, query, 50).unwrap();
+        for s in &got {
+            let (_, count, last) = reference.iter().find(|(id, _, _)| *id == s.id).unwrap();
+            assert_eq!(s.usage_count, *count, "query {query:?} payee {}", s.name);
+            assert_eq!(&s.last_used, last, "query {query:?} payee {}", s.name);
+        }
+    }
+    let all = PayeeService::suggest_payees(&db, book_id, "", 50).unwrap();
+    assert_eq!(all.len(), reference.len());
+    assert!(
+        PayeeService::suggest_payees(&db, book_id, "zzz", 50)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn test_backup_listing_cache_invalidates_on_file_change() {
+    let (dir, db, _book_id) = open_fresh_db();
+    drop(db);
+    let svc = BackupService::new(dir.path().join("finance.db"), dir.path().join("backups"));
+    let info = svc.create_managed_backup(false).unwrap();
+    let listed = svc.list_backups().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].schema_version, info.schema_version);
+
+    // Replacing the cached file's contents (new size/mtime/inode) must bypass the cache:
+    // the corrupted backup is re-verified and dropped from the listing.
+    let path = dir.path().join("backups").join(&info.name);
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, b"not a sqlite database").unwrap();
+    assert!(svc.list_backups().unwrap().is_empty());
+}

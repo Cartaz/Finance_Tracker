@@ -1,6 +1,7 @@
 //! Complete Finance Tracker view hierarchy matching all 9 QML pages pixel-for-pixel.
 
 use ft_core::app_state::TransactionView;
+use ft_core::reconciliation::ImportRowView;
 use ft_core::reporting::MissingFx;
 use iced::widget::{Column, Row, Space, column, container, row, scrollable, stack, text};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Shadow};
@@ -14,51 +15,88 @@ use crate::state::{
     tx_amount_text, tx_flow_text,
 };
 use crate::widgets::{
-    CARD_PAD, DANGER, DEFAULT_WINDOW_STEP, FONT_BOLD, FONT_EXTRA_BOLD, GAP, WindowedListConfig,
-    accent_note, action_btn, bounded_list, card, check_field, choice_field, data_row, empty_box,
-    input_field, metric_card, note, section_tabs, windowed_list,
+    CARD_PAD, CHOICE_FIELD_HEIGHT, COMPACT_ACTION_HEIGHT, DANGER, DEFAULT_WINDOW_STEP, FONT_BOLD,
+    FONT_EXTRA_BOLD, GAP, WindowedListConfig, accent_note, action_btn, bounded_list, card,
+    check_field, choice_field, data_row, data_row_height, empty_box, input_field, metric_card,
+    note, section_tabs, windowed_list,
 };
 
 /// Static presentation geometry of each viewport-windowed list.
 struct ListSpec {
     max_height: f32,
     empty_text: &'static str,
-    /// Calibrated average rendered row height (px) used for spacer sizing.
-    est_row_height: f32,
     window_step: usize,
 }
 
 impl ListKey {
     fn spec(self) -> ListSpec {
-        let (max_height, empty_text, est_row_height, window_step) = match self {
-            ListKey::Transactions => (700.0, "Nessuna transazione.", 92.0, DEFAULT_WINDOW_STEP),
+        let (max_height, empty_text, window_step) = match self {
+            ListKey::Transactions => (700.0, "Nessuna transazione.", DEFAULT_WINDOW_STEP),
             // Heavy rows (2 pick_lists each): 3-row chunks keep ~10-13 live rows (~1.7-2.2x
             // viewport) instead of 16, cutting pick_list layout cost and cosmic-text buffer RAM.
-            ListKey::ImportRows => (560.0, "Nessuna riga.", 96.0, 3),
-            ListKey::LoanPlan => (260.0, "Nessuna rata residua.", 54.0, DEFAULT_WINDOW_STEP),
-            ListKey::LoanPayments => (220.0, "Nessuna rata registrata.", 54.0, DEFAULT_WINDOW_STEP),
-            ListKey::ForecastOccurrences => (
-                420.0,
-                "Nessuna occorrenza prevista.",
-                54.0,
-                DEFAULT_WINDOW_STEP,
-            ),
+            ListKey::ImportRows => (560.0, "Nessuna riga.", 3),
+            ListKey::LoanPlan => (260.0, "Nessuna rata residua.", DEFAULT_WINDOW_STEP),
+            ListKey::LoanPayments => (220.0, "Nessuna rata registrata.", DEFAULT_WINDOW_STEP),
+            ListKey::ForecastOccurrences => {
+                (420.0, "Nessuna occorrenza prevista.", DEFAULT_WINDOW_STEP)
+            }
         };
         ListSpec {
             max_height,
             empty_text,
-            est_row_height,
             window_step,
         }
     }
 }
 
+/// `Some(needs_date)` when a transaction row offers the reverse action.
+fn tx_reverse_action(t: &TransactionView) -> Option<bool> {
+    let needs_date = t.reversal_blocker.as_deref() == Some("BOUNDARY");
+    (t.reversible || needs_date).then_some(needs_date)
+}
+
+/// Which controls an import-row line shows; drives both its rendering and its height.
+#[derive(Clone, Copy)]
+struct ImportRowMode {
+    resolved: bool,
+    can_post: bool,
+}
+
+impl ImportRowMode {
+    fn actions_height(self) -> Option<f32> {
+        if self.resolved {
+            None
+        } else if self.can_post {
+            Some(CHOICE_FIELD_HEIGHT)
+        } else {
+            Some(COMPACT_ACTION_HEIGHT)
+        }
+    }
+}
+
 impl FinanceApp {
-    /// Viewport-windowed list bound to the app-owned scroll offset and geometry of `key`.
+    fn import_row_mode(&self, r: &ImportRowView) -> ImportRowMode {
+        let resolved = matches!(r.review_state.as_str(), "MATCHED" | "POSTED" | "IGNORED");
+        let blocked = matches!(
+            r.review_state.as_str(),
+            "OUTSIDE_TRACKING" | "TRACKING_AMBIGUOUS" | "AMBIGUOUS"
+        );
+        let can_post = !resolved
+            && !blocked
+            && self
+                .opt_import_row_kinds
+                .get(&r.id)
+                .is_some_and(|opts| !opts.is_empty());
+        ImportRowMode { resolved, can_post }
+    }
+
+    /// Viewport-windowed list bound to the app-owned scroll offset and geometry of `key`;
+    /// `row_height` must return the laid-out height of `render_item(idx)`.
     fn list_view<'a>(
         &self,
         key: ListKey,
         total_count: usize,
+        row_height: impl Fn(usize) -> f32,
         render_item: impl FnMut(usize) -> Element<'a, Message>,
     ) -> Element<'a, Message> {
         let spec = key.spec();
@@ -69,9 +107,9 @@ impl FinanceApp {
                 empty_text: spec.empty_text,
                 total_count,
                 scroll_y: self.list_scroll.offset(key),
-                est_row_height: spec.est_row_height,
                 window_step: spec.window_step,
             },
+            row_height,
             move |y| Message::ListScrolled(key, y),
             render_item,
         )
@@ -739,9 +777,17 @@ impl FinanceApp {
 
         let tx_list = if let Some(s) = self.snapshot.as_ref() {
             let txs = &s.transactions;
-            self.list_view(ListKey::Transactions, txs.len(), |idx| {
-                self.view_tx_row(&txs[idx], true)
-            })
+            self.list_view(
+                ListKey::Transactions,
+                txs.len(),
+                |idx| {
+                    data_row_height(
+                        true,
+                        tx_reverse_action(&txs[idx]).map(|_| COMPACT_ACTION_HEIGHT),
+                    )
+                },
+                |idx| self.view_tx_row(&txs[idx], true),
+            )
         } else {
             empty_box(ListKey::Transactions.spec().empty_text)
         };
@@ -779,7 +825,6 @@ impl FinanceApp {
             format!("{} · {}", t.description, flow)
         };
         let is_reversed = t.reversal_blocker.as_deref() == Some("REVERSED");
-        let needs_date = t.reversal_blocker.as_deref() == Some("BOUNDARY");
         let mut detail = format!("{} · {}", t.transaction_date, kind_label(&t.kind));
         if is_reversed {
             detail.push_str(" · stornata");
@@ -790,7 +835,7 @@ impl FinanceApp {
             ThemeTokens::TEXT
         };
         let mut actions = Vec::new();
-        if with_actions && (t.reversible || needs_date) {
+        if let Some(needs_date) = tx_reverse_action(t).filter(|_| with_actions) {
             actions.push(action_btn(
                 if needs_date { "Storna…" } else { "Storna" },
                 Some(Message::RequestReverseTx(
@@ -1290,35 +1335,41 @@ impl FinanceApp {
 
         let occ_list = if let Some(r) = self.fc_report.as_ref() {
             let occs = &r.occurrences;
-            self.list_view(ListKey::ForecastOccurrences, occs.len(), |idx| {
-                let o = &occs[idx];
-                let val = if o.direction == "TRANSFER" {
-                    self.fmt_money(Some(o.amount_minor), &o.currency)
-                } else {
-                    self.fmt_money(o.base_amount_minor, ccy)
-                };
-                let sub = if o.currency != ccy {
-                    format!(
-                        "{} · origine {}",
-                        o.kind,
+            let plain = data_row_height(true, None);
+            self.list_view(
+                ListKey::ForecastOccurrences,
+                occs.len(),
+                |_| plain,
+                |idx| {
+                    let o = &occs[idx];
+                    let val = if o.direction == "TRANSFER" {
                         self.fmt_money(Some(o.amount_minor), &o.currency)
-                    )
-                } else {
-                    o.kind.clone()
-                };
-                data_row(
-                    if o.description.is_empty() {
-                        &o.kind
                     } else {
-                        &o.description
-                    },
-                    sub,
-                    format!("{} · {}", o.due_date, o.direction),
-                    val,
-                    ThemeTokens::TEXT,
-                    Vec::new(),
-                )
-            })
+                        self.fmt_money(o.base_amount_minor, ccy)
+                    };
+                    let sub = if o.currency != ccy {
+                        format!(
+                            "{} · origine {}",
+                            o.kind,
+                            self.fmt_money(Some(o.amount_minor), &o.currency)
+                        )
+                    } else {
+                        o.kind.clone()
+                    };
+                    data_row(
+                        if o.description.is_empty() {
+                            &o.kind
+                        } else {
+                            &o.description
+                        },
+                        sub,
+                        format!("{} · {}", o.due_date, o.direction),
+                        val,
+                        ThemeTokens::TEXT,
+                        Vec::new(),
+                    )
+                },
+            )
         } else {
             empty_box(ListKey::ForecastOccurrences.spec().empty_text)
         };
@@ -1588,22 +1639,28 @@ impl FinanceApp {
                 .unwrap_or(&sel.currency);
             let plan_list = if let Some(p) = self.loan_plan.as_ref() {
                 let rows = &p.rows;
-                self.list_view(ListKey::LoanPlan, rows.len(), |idx| {
-                    let r = &rows[idx];
-                    data_row(
-                        format!("#{} · {}", r.installment_number, r.due_date),
-                        format!(
-                            "Capitale {} · Interessi {} · {}",
-                            self.fmt_money(Some(r.principal_minor), plan_ccy),
-                            self.fmt_money(Some(r.interest_minor), plan_ccy),
-                            self.fmt_bps(Some(r.annual_rate_bps))
-                        ),
-                        "",
-                        self.fmt_money(Some(r.payment_minor), plan_ccy),
-                        ThemeTokens::TEXT,
-                        Vec::new(),
-                    )
-                })
+                let plain = data_row_height(true, None);
+                self.list_view(
+                    ListKey::LoanPlan,
+                    rows.len(),
+                    |_| plain,
+                    |idx| {
+                        let r = &rows[idx];
+                        data_row(
+                            format!("#{} · {}", r.installment_number, r.due_date),
+                            format!(
+                                "Capitale {} · Interessi {} · {}",
+                                self.fmt_money(Some(r.principal_minor), plan_ccy),
+                                self.fmt_money(Some(r.interest_minor), plan_ccy),
+                                self.fmt_bps(Some(r.annual_rate_bps))
+                            ),
+                            "",
+                            self.fmt_money(Some(r.payment_minor), plan_ccy),
+                            ThemeTokens::TEXT,
+                            Vec::new(),
+                        )
+                    },
+                )
             } else {
                 empty_box(ListKey::LoanPlan.spec().empty_text)
             };
@@ -1623,23 +1680,29 @@ impl FinanceApp {
                 })
                 .collect();
 
-            let pay_list = self.list_view(ListKey::LoanPayments, self.loan_payments.len(), |idx| {
-                let pm = &self.loan_payments[idx];
-                data_row(
-                    format!("#{} · {}", pm.installment_number, pm.due_date),
-                    format!(
-                        "{} · capitale {} · interessi {} · {}",
-                        pm.payment_kind,
-                        self.fmt_money(Some(pm.principal_minor), plan_ccy),
-                        self.fmt_money(Some(pm.interest_minor), plan_ccy),
-                        self.fmt_bps(Some(pm.annual_rate_bps))
-                    ),
-                    "",
-                    self.fmt_money(Some(pm.payment_minor), plan_ccy),
-                    ThemeTokens::TEXT,
-                    Vec::new(),
-                )
-            });
+            let plain = data_row_height(true, None);
+            let pay_list = self.list_view(
+                ListKey::LoanPayments,
+                self.loan_payments.len(),
+                |_| plain,
+                |idx| {
+                    let pm = &self.loan_payments[idx];
+                    data_row(
+                        format!("#{} · {}", pm.installment_number, pm.due_date),
+                        format!(
+                            "{} · capitale {} · interessi {} · {}",
+                            pm.payment_kind,
+                            self.fmt_money(Some(pm.principal_minor), plan_ccy),
+                            self.fmt_money(Some(pm.interest_minor), plan_ccy),
+                            self.fmt_bps(Some(pm.annual_rate_bps))
+                        ),
+                        "",
+                        self.fmt_money(Some(pm.payment_minor), plan_ccy),
+                        ThemeTokens::TEXT,
+                        Vec::new(),
+                    )
+                },
+            );
 
             dcol = dcol
                 .push(
@@ -2005,39 +2068,89 @@ impl FinanceApp {
         let mut rows_body = Column::new().spacing(10).width(Length::Fill);
         if let Some(bid) = self.import_batch_id {
             const EMPTY_OPTS: &[crate::widgets::ChoiceOption] = &[];
-            let rows_list = self.list_view(ListKey::ImportRows, self.import_rows.len(), |idx| {
-                let r = &self.import_rows[idx];
-                let resolved = matches!(r.review_state.as_str(), "MATCHED" | "POSTED" | "IGNORED");
-                let blocked = matches!(
-                    r.review_state.as_str(),
-                    "OUTSIDE_TRACKING" | "TRACKING_AMBIGUOUS" | "AMBIGUOUS"
-                );
-                let k_opts = self
-                    .opt_import_row_kinds
-                    .get(&r.id)
-                    .map(|opts| opts.as_ref())
-                    .unwrap_or(EMPTY_OPTS);
-                let c_opts = self
-                    .opt_import_row_counters
-                    .get(&r.id)
-                    .map(|opts| opts.as_ref())
-                    .unwrap_or(EMPTY_OPTS);
-                let can_post = !resolved && !blocked && !k_opts.is_empty();
-                let rid = r.id;
+            let row_height = |idx: usize| {
+                let mode = self.import_row_mode(&self.import_rows[idx]);
+                data_row_height(true, mode.actions_height())
+            };
+            let rows_list = self.list_view(
+                ListKey::ImportRows,
+                self.import_rows.len(),
+                row_height,
+                |idx| {
+                    let r = &self.import_rows[idx];
+                    let ImportRowMode { resolved, can_post } = self.import_row_mode(r);
+                    let k_opts = self
+                        .opt_import_row_kinds
+                        .get(&r.id)
+                        .map(|opts| opts.as_ref())
+                        .unwrap_or(EMPTY_OPTS);
+                    let c_opts = self
+                        .opt_import_row_counters
+                        .get(&r.id)
+                        .map(|opts| opts.as_ref())
+                        .unwrap_or(EMPTY_OPTS);
+                    let rid = r.id;
 
-                let mut acts: Vec<Element<'_, Message>> = Vec::new();
-                if !resolved {
-                    for c in &r.candidates {
-                        let label = if !c.payee_name.is_empty() {
-                            c.payee_name.as_str()
-                        } else if !c.description.is_empty() {
-                            c.description.as_str()
-                        } else {
-                            c.kind.as_str()
-                        };
+                    let mut acts: Vec<Element<'_, Message>> = Vec::new();
+                    if !resolved {
+                        for c in &r.candidates {
+                            let label = if !c.payee_name.is_empty() {
+                                c.payee_name.as_str()
+                            } else if !c.description.is_empty() {
+                                c.description.as_str()
+                            } else {
+                                c.kind.as_str()
+                            };
+                            acts.push(action_btn(
+                                format!("Collega #{} · {}", c.id, label),
+                                Some(Message::ImportRowLink(rid, c.id)),
+                                false,
+                                false,
+                                true,
+                                false,
+                                false,
+                            ));
+                        }
+                    }
+                    if can_post {
+                        let sel_k = self
+                            .import_row_kind
+                            .get(&rid)
+                            .map(String::as_str)
+                            .unwrap_or("");
+                        let sel_c = self
+                            .import_row_counter
+                            .get(&rid)
+                            .map(String::as_str)
+                            .unwrap_or("");
+                        acts.push(
+                            container(choice_field("", k_opts, sel_k, move |k| {
+                                Message::ImportRowKindSelected(rid, k)
+                            }))
+                            .width(Length::Fixed(140.0))
+                            .into(),
+                        );
+                        acts.push(
+                            container(choice_field("", c_opts, sel_c, move |c| {
+                                Message::ImportRowCounterSelected(rid, c)
+                            }))
+                            .width(Length::Fixed(210.0))
+                            .into(),
+                        );
                         acts.push(action_btn(
-                            format!("Collega #{} · {}", c.id, label),
-                            Some(Message::ImportRowLink(rid, c.id)),
+                            "Registra nel ledger",
+                            (!sel_c.is_empty()).then_some(Message::ImportRowPost(rid)),
+                            true,
+                            false,
+                            true,
+                            false,
+                            false,
+                        ));
+                    }
+                    if !resolved {
+                        acts.push(action_btn(
+                            "Ignora",
+                            Some(Message::ImportRowIgnore(rid)),
                             false,
                             false,
                             true,
@@ -2045,67 +2158,21 @@ impl FinanceApp {
                             false,
                         ));
                     }
-                }
-                if can_post {
-                    let sel_k = self
-                        .import_row_kind
-                        .get(&rid)
-                        .map(String::as_str)
-                        .unwrap_or("");
-                    let sel_c = self
-                        .import_row_counter
-                        .get(&rid)
-                        .map(String::as_str)
-                        .unwrap_or("");
-                    acts.push(
-                        container(choice_field("", k_opts, sel_k, move |k| {
-                            Message::ImportRowKindSelected(rid, k)
-                        }))
-                        .width(Length::Fixed(140.0))
-                        .into(),
-                    );
-                    acts.push(
-                        container(choice_field("", c_opts, sel_c, move |c| {
-                            Message::ImportRowCounterSelected(rid, c)
-                        }))
-                        .width(Length::Fixed(210.0))
-                        .into(),
-                    );
-                    acts.push(action_btn(
-                        "Registra nel ledger",
-                        (!sel_c.is_empty()).then_some(Message::ImportRowPost(rid)),
-                        true,
-                        false,
-                        true,
-                        false,
-                        false,
-                    ));
-                }
-                if !resolved {
-                    acts.push(action_btn(
-                        "Ignora",
-                        Some(Message::ImportRowIgnore(rid)),
-                        false,
-                        false,
-                        true,
-                        false,
-                        false,
-                    ));
-                }
 
-                data_row(
-                    if r.description.is_empty() {
-                        "—"
-                    } else {
-                        &r.description
-                    },
-                    format!("#{} · {}", r.row_number, r.transaction_date),
-                    &r.review_state,
-                    self.fmt_money(Some(r.amount_minor), &r.currency_code),
-                    ThemeTokens::TEXT,
-                    acts,
-                )
-            });
+                    data_row(
+                        if r.description.is_empty() {
+                            "—"
+                        } else {
+                            &r.description
+                        },
+                        format!("#{} · {}", r.row_number, r.transaction_date),
+                        &r.review_state,
+                        self.fmt_money(Some(r.amount_minor), &r.currency_code),
+                        ThemeTokens::TEXT,
+                        acts,
+                    )
+                },
+            );
 
             rows_body = rows_body.push(rows_list);
             rows_body = rows_body.push(

@@ -27,7 +27,8 @@ pub const DEFAULT_BATCH_LIST_LIMIT: i64 = 50;
 /// Single definition of reconciliation-candidate eligibility shared by the per-row and batch
 /// queries: a non-reversal, non-reversed transaction posting to account `?2` in book `?1` that
 /// is neither linked to nor already matched by an import row of that account. The arguments
-/// add result columns, the date predicate (over `?3`/`?4`) and an optional `HAVING` clause.
+/// add result columns, the date predicate (over `?3`, plus `?4` if needed) and an optional
+/// `HAVING` clause.
 macro_rules! candidate_sql {
     ($extra_cols:literal, $date_filter:literal, $having:literal) => {
         concat!(
@@ -477,14 +478,11 @@ impl ReconciliationService {
         drop(stmt);
 
         let mut out = Vec::with_capacity(raw_rows.len());
-        let candidates_by_key = if let (Some(min_date), Some(max_date)) = (
-            raw_rows.iter().map(|r| r.tx_date.as_str()).min(),
-            raw_rows.iter().map(|r| r.tx_date.as_str()).max(),
-        ) {
-            Self::candidates_for_date_range(conn, book_id, source_account_id, min_date, max_date)?
-        } else {
-            HashMap::new()
-        };
+        let mut page_dates: Vec<&str> = raw_rows.iter().map(|r| r.tx_date.as_str()).collect();
+        page_dates.sort_unstable();
+        page_dates.dedup();
+        let candidates_by_key =
+            Self::candidates_for_dates(conn, book_id, source_account_id, &page_dates)?;
         // Posting capabilities depend only on currency and amount sign (`PostingPolicy`).
         let mut caps_cache: HashMap<(String, i64), HashMap<String, Vec<i64>>> = HashMap::new();
         for r in raw_rows {
@@ -1003,24 +1001,29 @@ impl ReconciliationService {
         })
     }
 
-    /// Batch form of [`Self::candidate_details`]: every eligible candidate dated within
-    /// `[min_date, max_date]`, keyed by `(transaction_date, net quantity on the account)`.
-    fn candidates_for_date_range(
+    /// Batch form of [`Self::candidate_details`]: every eligible candidate dated on one of
+    /// `dates` (exact days, so sparse pages never scan the span between them), keyed by
+    /// `(transaction_date, net quantity on the account)`.
+    fn candidates_for_dates(
         conn: &Connection,
         book_id: i64,
         account_id: i64,
-        min_date: &str,
-        max_date: &str,
+        dates: &[&str],
     ) -> Result<HashMap<(String, i64), Vec<CandidateTransaction>>> {
+        if dates.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let dates_json = serde_json::to_string(dates)
+            .map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
         let mut stmt = conn
             .prepare_cached(candidate_sql!(
                 ", SUM(e.quantity_minor) AS net_qty",
-                "t.transaction_date BETWEEN ?3 AND ?4",
+                "t.transaction_date IN (SELECT value FROM json_each(?3))",
                 ""
             ))
             .map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
         let rows = stmt
-            .query_map(params![book_id, account_id, min_date, max_date], |r| {
+            .query_map(params![book_id, account_id, dates_json], |r| {
                 Ok((Self::candidate_from_row(r)?, r.get::<_, Option<i64>>(6)?))
             })
             .map_err(|e| FinanceError::DatabaseIntegrity(e.to_string()))?;
@@ -1457,15 +1460,14 @@ mod tests {
         )
         .unwrap();
 
-        let batch = ReconciliationService::candidates_for_date_range(
+        let batch = ReconciliationService::candidates_for_dates(
             conn,
             book_id,
             bank.id,
-            "2026-03-01",
-            "2026-03-04",
+            &["2026-03-01", "2026-03-02", "2026-03-04"],
         )
         .unwrap();
-        let mut checked = 0;
+        let (mut checked, mut skipped) = (0, 0);
         for day in 1..=4 {
             let date = format!("2026-03-{day:02}");
             for amount in [-500_i64, -600, -700, -800, 1_000_000] {
@@ -1476,11 +1478,21 @@ mod tests {
                     .get(&(date.clone(), amount))
                     .cloned()
                     .unwrap_or_default();
+                if day == 3 {
+                    // Days outside the requested set are never loaded, even inside the span.
+                    assert!(from_batch.is_empty(), "date {date} was not requested");
+                    skipped += single.len();
+                    continue;
+                }
                 assert_eq!(single, from_batch, "date {date} amount {amount}");
                 checked += single.len();
             }
         }
         assert!(checked > 10, "fixture must exercise multi-candidate keys");
+        assert!(
+            skipped > 0,
+            "the unrequested day must have candidates to exclude"
+        );
         let all_ids: Vec<i64> = batch.values().flatten().map(|c| c.id).collect();
         assert!(
             !all_ids.contains(&ids[0]),

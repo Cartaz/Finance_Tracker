@@ -217,14 +217,23 @@ pub fn run_csv_import_worker(
 
 /// Creates a managed backup and reloads the canonical `BackupService` listing on the worker,
 /// so retention/pruning rules stay owned by `ft-core` and the UI thread does no filesystem I/O.
-pub fn run_managed_backup_worker(bc: &BackupController) -> Result<Vec<BackupInfo>, String> {
+pub fn run_managed_backup_worker(bc: &BackupController) -> Result<ManagedBackupDone, String> {
     bc.create_backup().map_err(|e| e.to_string())?;
-    bc.list_backups().map_err(|e| e.to_string())
+    Ok(ManagedBackupDone {
+        listing: bc.list_backups().map_err(|e| e.to_string()),
+    })
+}
+
+/// A managed backup that was written; refreshing the listing afterwards may still fail
+/// without turning the successful backup into an error.
+#[derive(Debug, Clone)]
+pub struct ManagedBackupDone {
+    pub listing: Result<Vec<BackupInfo>, String>,
 }
 
 #[derive(Debug, Clone)]
 pub enum BgOutcome {
-    BackupCreated(Result<Vec<BackupInfo>, String>),
+    BackupCreated(Result<ManagedBackupDone, String>),
     BackupExported(Option<Result<BackupInfo, String>>),
     RestorePrepared(Option<Result<RestorePlan, String>>),
     CsvImported(Option<Result<CsvImportBundle, String>>),
@@ -2268,7 +2277,11 @@ impl FinanceApp {
                 Task::none()
             }
             Message::FcApply => match self.reload_forecast() {
-                Ok(()) => Task::none(),
+                Ok(()) => {
+                    // A new range is a different report: show it from its first occurrence.
+                    self.list_scroll.snap_to_top(ListKey::ForecastOccurrences);
+                    Task::none()
+                }
                 Err(err) => self.show_toast(err.to_string(), true),
             },
 
@@ -2905,8 +2918,11 @@ impl FinanceApp {
         self.busy = false;
         self.maintenance = false;
         match outcome {
-            BgOutcome::BackupCreated(Ok(backups)) => {
-                self.backups = backups;
+            BgOutcome::BackupCreated(Ok(done)) => {
+                match done.listing {
+                    Ok(backups) => self.backups = backups,
+                    Err(e) => error!("backup created but listing failed: {e}"),
+                }
                 self.show_toast("Backup locale creato", false)
             }
             BgOutcome::BackupCreated(Err(e)) => self.show_toast(e, true),

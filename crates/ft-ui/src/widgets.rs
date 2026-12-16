@@ -1,6 +1,6 @@
 //! Finance Tracker Dark Neumorphism UI building blocks matching `ui/qml/*.qml` pixel-for-pixel.
 
-use iced::widget::text::LineHeight;
+use iced::widget::text::{LineHeight, Wrapping};
 use iced::widget::{
     Column, Row, Space, button, checkbox, column, container, pick_list, scrollable, text,
     text_input,
@@ -378,7 +378,7 @@ const DATA_ROW_TEXT_GAP: f32 = 3.0;
 const DATA_ROW_ACTIONS_GAP: f32 = 8.0;
 const DATA_ROW_DIVIDER: f32 = 1.0;
 
-/// Laid-out height of a [`data_row`] whose texts fit on one line. `actions_height` is the
+/// Laid-out height of a [`data_row`] (its texts never wrap). `actions_height` is the
 /// tallest action widget (`None` without actions). Lets windowed lists size their spacers
 /// from the real row geometry instead of a guessed average.
 pub fn data_row_height(has_subtitle: bool, actions_height: Option<f32>) -> f32 {
@@ -407,20 +407,25 @@ pub fn data_row<'a, Message: 'a>(
     let det_s = detail.into();
     let val_s = value.into();
 
+    // Single-line texts clipped at the column edge (QML `elide`): a row's height never
+    // depends on text length, which keeps `data_row_height` exact for windowed lists.
     let mut left = Column::new().spacing(DATA_ROW_TEXT_GAP).width(Length::Fill);
     left = left.push(
         text(title_s)
             .size(DATA_ROW_TITLE_SIZE)
             .font(FONT_BOLD)
-            .color(ThemeTokens::TEXT),
+            .color(ThemeTokens::TEXT)
+            .wrapping(Wrapping::None),
     );
     if !sub_s.is_empty() {
         left = left.push(
             text(sub_s)
                 .size(DATA_ROW_SUBTITLE_SIZE)
-                .color(ThemeTokens::MUTED),
+                .color(ThemeTokens::MUTED)
+                .wrapping(Wrapping::None),
         );
     }
+    let left = container(left).width(Length::Fill).clip(true);
 
     let mut top = Row::new()
         .spacing(14)
@@ -431,7 +436,8 @@ pub fn data_row<'a, Message: 'a>(
         top = top.push(
             text(det_s)
                 .size(DATA_ROW_SUBTITLE_SIZE)
-                .color(ThemeTokens::TEXT_MUTED),
+                .color(ThemeTokens::TEXT_MUTED)
+                .wrapping(Wrapping::None),
         );
     }
     if !val_s.is_empty() {
@@ -439,7 +445,8 @@ pub fn data_row<'a, Message: 'a>(
             text(val_s)
                 .size(DATA_ROW_TITLE_SIZE)
                 .font(FONT_BOLD)
-                .color(value_color),
+                .color(value_color)
+                .wrapping(Wrapping::None),
         );
     }
 
@@ -665,6 +672,18 @@ mod tests {
                     "sotto",
                     "dettaglio",
                     "1,00 €",
+                    Color::WHITE,
+                    vec![],
+                ),
+                data_row_height(true, None),
+            ),
+            (
+                // Texts far wider than the row stay on one line.
+                data_row(
+                    "Bonifico SEPA ".repeat(40),
+                    "descrizione molto lunga · Conto → Spese ".repeat(30),
+                    "2026-01-01 · Spesa",
+                    "1.234,56 €",
                     Color::WHITE,
                     vec![],
                 ),

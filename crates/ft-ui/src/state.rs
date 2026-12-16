@@ -85,10 +85,18 @@ impl ListScroll {
         self.pending_snap[key as usize] = true;
     }
 
-    /// Page change: the new page's lists start from fresh `scrollable` state at offset 0.
+    /// The list left the view and comes back as a new `scrollable`: start it at offset 0 and
+    /// snap iced's state too, in case the widget slot inherited another scrollable's offset.
+    fn reset(&mut self, key: ListKey) {
+        self.offsets[key as usize] = 0.0;
+        self.pending_snap[key as usize] = true;
+    }
+
+    /// Page change: every list of the new page starts from the top.
     fn reset_all(&mut self) {
-        self.offsets = [0.0; ListKey::ALL.len()];
-        self.pending_snap = [true; ListKey::ALL.len()];
+        for key in ListKey::ALL {
+            self.reset(key);
+        }
     }
 
     fn take_snap_tasks(&mut self) -> Option<Task<Message>> {
@@ -2619,6 +2627,10 @@ impl FinanceApp {
 
             // ---- Tools ----
             Message::ToolsTabSelected(i) => {
+                if self.tools_tab != i {
+                    // The import rows list is only built on the reconciliation tab.
+                    self.list_scroll.reset(ListKey::ImportRows);
+                }
                 self.tools_tab = i;
                 Task::none()
             }
@@ -3142,6 +3154,18 @@ mod tests {
         assert_eq!(s.offset(ListKey::ImportRows), 500.0);
         assert!(s.take_snap_tasks().is_some());
         assert!(s.take_snap_tasks().is_none(), "snaps are flushed once");
+
+        // A list leaving the view (e.g. tools tab switch) restarts at 0 and snaps iced too.
+        s.scrolled(ListKey::ImportRows, 900.0);
+        s.scrolled(ListKey::Transactions, 300.0);
+        s.reset(ListKey::ImportRows);
+        assert_eq!(s.offset(ListKey::ImportRows), 0.0);
+        assert_eq!(
+            s.offset(ListKey::Transactions),
+            300.0,
+            "other lists untouched"
+        );
+        assert!(s.take_snap_tasks().is_some());
 
         // Page change: fresh scrollables start at 0, so offsets reset immediately.
         s.reset_all();

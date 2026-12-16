@@ -592,8 +592,10 @@ pub fn windowed_list<'a, Message: 'a>(
         cfg.window_step,
     );
 
+    let mut keys = Vec::with_capacity(end - start + 2);
     let mut children: Vec<Element<'a, Message>> = Vec::with_capacity(end - start + 2);
     if start > 0 {
+        keys.push(KeyedRows::<Message>::BEFORE);
         children.push(
             Space::new()
                 .width(Length::Fill)
@@ -602,9 +604,11 @@ pub fn windowed_list<'a, Message: 'a>(
         );
     }
     for idx in start..end {
+        keys.push(idx);
         children.push(render_item(idx));
     }
     if end < total {
+        keys.push(KeyedRows::<Message>::AFTER);
         children.push(
             Space::new()
                 .width(Length::Fill)
@@ -613,13 +617,186 @@ pub fn windowed_list<'a, Message: 'a>(
         );
     }
 
-    let col = Column::with_children(children).width(Length::Fill);
-    scrollable(col)
+    let col = KeyedRows {
+        keys,
+        column: Column::with_children(children).width(Length::Fill).into(),
+    };
+    scrollable(Element::new(col))
         .id(cfg.scroll_id)
         .height(Length::Shrink)
         .on_scroll(move |vp| on_scroll(vp.absolute_offset().y))
         .style(styles::neu_scrollbar)
         .into_element_bounded(cfg.max_height)
+}
+
+/// Column whose children keep their widget state by row key instead of by position.
+///
+/// iced matches child state positionally (`keyed_column` only handles a single insertion or
+/// removal), so when a window slides every row would inherit its neighbour's state, e.g. an
+/// open pick_list menu jumping to another import row. Before the positional diff, the child
+/// trees are reordered to follow their keys; rows that stay in the window also keep their
+/// shaped text.
+struct KeyedRows<'a, Message> {
+    keys: Vec<usize>,
+    column: Element<'a, Message>,
+}
+
+impl<Message> KeyedRows<'_, Message> {
+    const BEFORE: usize = usize::MAX - 1;
+    const AFTER: usize = usize::MAX;
+}
+
+struct RowKeys(Vec<usize>);
+
+impl<Message> iced::advanced::Widget<Message, iced::Theme, iced::Renderer>
+    for KeyedRows<'_, Message>
+{
+    fn tag(&self) -> iced::advanced::widget::tree::Tag {
+        iced::advanced::widget::tree::Tag::of::<RowKeys>()
+    }
+
+    fn state(&self) -> iced::advanced::widget::tree::State {
+        iced::advanced::widget::tree::State::new(RowKeys(self.keys.clone()))
+    }
+
+    fn children(&self) -> Vec<iced::advanced::widget::Tree> {
+        vec![iced::advanced::widget::Tree::new(&self.column)]
+    }
+
+    fn diff(&self, tree: &mut iced::advanced::widget::Tree) {
+        use iced::advanced::widget::Tree;
+        let RowKeys(old_keys) = tree.state.downcast_mut::<RowKeys>();
+        if *old_keys != self.keys {
+            if let Some(column_tree) = tree.children.first_mut() {
+                let mut old: Vec<Option<Tree>> = std::mem::take(&mut column_tree.children)
+                    .into_iter()
+                    .map(Some)
+                    .collect();
+                column_tree.children = self
+                    .keys
+                    .iter()
+                    .map(|key| {
+                        old_keys
+                            .iter()
+                            .position(|old_key| old_key == key)
+                            .and_then(|i| old.get_mut(i).and_then(Option::take))
+                            .unwrap_or_else(Tree::empty)
+                    })
+                    .collect();
+            }
+            old_keys.clone_from(&self.keys);
+        }
+        tree.diff_children(std::slice::from_ref(&self.column));
+    }
+
+    fn size(&self) -> iced::Size<Length> {
+        self.column.as_widget().size()
+    }
+
+    fn size_hint(&self) -> iced::Size<Length> {
+        self.column.as_widget().size_hint()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        renderer: &iced::Renderer,
+        limits: &iced::advanced::layout::Limits,
+    ) -> iced::advanced::layout::Node {
+        self.column
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn iced::advanced::widget::Operation,
+    ) {
+        self.column
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        event: &iced::Event,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn iced::advanced::Clipboard,
+        shell: &mut iced::advanced::Shell<'_, Message>,
+        viewport: &iced::Rectangle,
+    ) {
+        self.column.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+        renderer: &iced::Renderer,
+    ) -> iced::mouse::Interaction {
+        self.column.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        style: &iced::advanced::renderer::Style,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+    ) {
+        self.column.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &iced::Rectangle,
+        translation: iced::Vector,
+    ) -> Option<iced::advanced::overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
+        self.column.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
 }
 
 trait BoundedExt<'a, Message> {
@@ -750,5 +927,56 @@ mod tests {
         // Short lists render whole.
         let w = row_window(10, height, 500.0, max_height, step);
         assert_eq!((w.start, w.end, w.before, w.after), (0, 10, 0.0, 0.0));
+    }
+
+    fn keyed_rows(start: usize, end: usize) -> Element<'static, ()> {
+        let mut keys = Vec::new();
+        let mut column = Column::new();
+        if start > 0 {
+            keys.push(KeyedRows::<()>::BEFORE);
+            column = column.push(Space::new().height(Length::Fixed(10.0)));
+        }
+        for idx in start..end {
+            keys.push(idx);
+            column = column.push(text_input("", "").on_input(|_| ()));
+        }
+        Element::new(KeyedRows {
+            keys,
+            column: column.into(),
+        })
+    }
+
+    type InputState = iced::widget::text_input::State<
+        <iced::Renderer as iced::advanced::text::Renderer>::Paragraph,
+    >;
+
+    fn input_state(tree: &mut Tree, position: usize) -> &mut InputState {
+        tree.children[0].children[position]
+            .state
+            .downcast_mut::<InputState>()
+    }
+
+    #[test]
+    fn keyed_rows_keep_widget_state_with_their_row_when_the_window_slides() {
+        // Rows 0..12 rendered; focus row 10 (stands in for an open pick_list menu).
+        let first = keyed_rows(0, 12);
+        let mut tree = Tree::new(&first);
+        input_state(&mut tree, 10).focus();
+
+        // Window slides by 3 rows and gains the leading spacer: same child count shift.
+        let slid = keyed_rows(3, 15);
+        tree.diff(&slid);
+        // keys: [BEFORE, 3, 4, ..., 14] -> row 10 sits at position 1 + (10 - 3) = 8.
+        for position in 1..13 {
+            let focused = input_state(&mut tree, position).is_focused();
+            assert_eq!(focused, position == 8, "position {position}");
+        }
+
+        // Row 10 leaves the window: its state is dropped, nobody inherits the focus.
+        let gone = keyed_rows(12, 24);
+        tree.diff(&gone);
+        for position in 1..13 {
+            assert!(!input_state(&mut tree, position).is_focused());
+        }
     }
 }

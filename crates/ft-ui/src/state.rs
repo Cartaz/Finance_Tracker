@@ -173,15 +173,16 @@ pub enum ModalState {
     ConfirmExternalRestore,
 }
 
+/// A committed CSV import plus the worker's preload of the batch list and first row page.
+/// A failed preload never turns the committed import into an error.
 #[derive(Debug, Clone)]
 pub struct CsvImportBundle {
     pub result: ImportResult,
-    pub batches: Vec<ImportBatch>,
-    pub rows: Vec<ImportRowView>,
+    pub preload: Result<(Vec<ImportBatch>, Vec<ImportRowView>), String>,
 }
 
 /// Runs CSV import + reconciliation batch/page preload on a background worker DB connection
-/// so `BgOutcome::CsvImported` updates UI state with zero SQLite work on the UI thread.
+/// so `BgOutcome::CsvImported` normally updates UI state with no SQLite work on the UI thread.
 pub fn run_csv_import_worker(
     db_path: &Path,
     book_id: i64,
@@ -202,22 +203,20 @@ pub fn run_csv_import_worker(
             review_mode,
         )
         .map_err(|e| e.to_string())?;
-        let batches =
+        let preload =
             ReconciliationService::list_batches(&worker_db, book_id, DEFAULT_BATCH_LIST_LIMIT)
-                .map_err(|e| e.to_string())?;
-        let rows = ReconciliationService::batch_rows(
-            &worker_db,
-            book_id,
-            result.batch_id,
-            0,
-            Some(IMPORT_PAGE_SIZE + 1),
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(CsvImportBundle {
-            result,
-            batches,
-            rows,
-        })
+                .and_then(|batches| {
+                    let rows = ReconciliationService::batch_rows(
+                        &worker_db,
+                        book_id,
+                        result.batch_id,
+                        0,
+                        Some(IMPORT_PAGE_SIZE + 1),
+                    )?;
+                    Ok((batches, rows))
+                })
+                .map_err(|e| e.to_string());
+        Ok(CsvImportBundle { result, preload })
     })();
     worker_db.close();
     outcome
@@ -2978,11 +2977,29 @@ impl FinanceApp {
             BgOutcome::CsvImported(Some(Err(e))) => self.show_toast(e, true),
             BgOutcome::CsvImported(Some(Ok(bundle))) => {
                 self.tools_tab = 1;
-                self.import_batches = bundle.batches;
-                self.apply_import_batch_rows(bundle.result.batch_id, 0, bundle.rows);
-                self.fresh.reconciliation = self
-                    .current_db_token()
-                    .map(|t| (t, self.import_batch_id, self.import_page_index));
+                let batch_id = bundle.result.batch_id;
+                match bundle.preload {
+                    Ok((batches, rows)) => {
+                        self.import_batches = batches;
+                        self.apply_import_batch_rows(batch_id, 0, rows);
+                        self.fresh.reconciliation = self
+                            .current_db_token()
+                            .map(|t| (t, self.import_batch_id, self.import_page_index));
+                    }
+                    Err(e) => {
+                        // The import is committed: load it here instead of reporting failure.
+                        error!("CSV import committed but its preload failed: {e}");
+                        let fallback = self.load_import_batch(batch_id, 0).and_then(|()| {
+                            if let Some(ctrl) = self.controller.as_ref() {
+                                self.import_batches = ctrl.list_import_batches()?;
+                            }
+                            Ok(())
+                        });
+                        if let Err(e) = fallback {
+                            error!("reloading the imported batch failed: {e}");
+                        }
+                    }
+                }
                 self.show_toast(
                     format!("Importate {} righe", bundle.result.row_count),
                     false,
